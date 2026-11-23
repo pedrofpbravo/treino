@@ -4,7 +4,7 @@
 // plus ~6 weeks of generated training history so prefill, history and all
 // charts render meaningfully.
 
-import { normalize, logDocId, todayStr, addDaysStr, entryReps, parseRefWeight } from "./logic.js";
+import { normalize, logDocId, todayStr, addDaysStr, entryReps, parseRefWeight, DEFAULT_GYM, normalizePulley, buildPulleyTwinData } from "./logic.js";
 import { DEFAULT_MUSCLES, DEFAULT_CARDIO_TYPES, SEED_EXERCISES, SEED_PROGRAMS } from "./seed.js";
 
 const ts = (ms = Date.now()) => ({ toMillis: () => ms, toDate: () => new Date(ms) });
@@ -204,6 +204,60 @@ function baseWeight(exerciseId) {
   });
 })();
 
+// Séries > Ciclo needs history: the second program gets one COMPLETE cycle
+// (every day finished, 2 days apart, 40+ days back) and an OPEN one that
+// starts with its first day 10 days back (the session above adds a later day).
+// Each session carries its own logs, so the cycle's set counts are not empty.
+// Fixed offsets, no rng: the sequence of the other generators is untouched.
+(function generateCycleHistory() {
+  const today = todayStr();
+  const prog = store.programs[1];
+  if (!prog) return;
+  const days = store.days.filter((day) => day.programId === prog.id);
+  if (days.length < 3) return;
+  const plan = [
+    ...days.map((day, i) => ({ day, back: 40 - 2 * i })),
+    { day: days[0], back: 10 },
+  ];
+  plan.forEach(({ day, back }) => {
+    const date = addDaysStr(today, -back);
+    const sid = `sess-${date}-${day.id}`;
+    if (!store.sessions.some((item) => item.id === sid)) {
+      store.sessions.push({
+        id: sid,
+        date,
+        programId: prog.id,
+        dayId: day.id,
+        dayName: day.name,
+        programName: prog.name,
+        finishedAt: ts(new Date(date + "T09:00").getTime()),
+      });
+    }
+    day.entries.forEach((entry, i) => {
+      const ex = store.exercises.find((item) => item.id === entry.exerciseId);
+      if (!ex) return;
+      const log = {
+        date,
+        programId: prog.id,
+        dayId: day.id,
+        exerciseId: entry.exerciseId,
+        exerciseName: ex.name,
+        dayName: day.name,
+        programName: prog.name,
+        sets: Array.from({ length: entry.targetSets }, () => ({
+          reps: entryReps(entry),
+          weight: baseWeight(entry.exerciseId),
+          done: true,
+        })),
+      };
+      const saved = { id: logDocId(log), ...log, ts: ts(new Date(date + "T08:00").getTime() + i * 60000) };
+      const existing = store.logs.findIndex((item) => item.id === saved.id);
+      if (existing >= 0) store.logs[existing] = saved;
+      else store.logs.push(saved);
+    });
+  });
+})();
+
 (function generateCardio() {
   const today = todayStr();
   const types = store.cardioTypes.filter((type) => type.id !== "ct-outro");
@@ -230,6 +284,148 @@ function baseWeight(exerciseId) {
       });
     }
   }
+})();
+
+// Debug-only assisted (counterweight) exercises, added after the other
+// generators (no rng, so their sequences are untouched):
+//  - dbg-gravitron: assisted, negative weights trending from -40 to -25 and in
+//    the first day of the first program, so Progresso shows progress.
+//  - dbg-assist-legacy: NOT assisted, with positive-weight logs, to test the
+//    "converter registros antigos" flow by ticking the checkbox.
+(function generateAssistedDebug() {
+  const prog = store.programs[0];
+  const day = store.days.find((d) => d.programId === prog.id);
+  const dorsais = "mus-dorsais";
+  store.exercises.push(
+    {
+      id: "dbg-gravitron",
+      name: "Gravitron (debug)",
+      nameLower: normalize("Gravitron (debug)"),
+      primaryMuscleId: dorsais,
+      secondaryMuscleIds: [],
+      similarIds: [],
+      refWeight: "-30",
+      note: "",
+      assisted: true,
+      createdAt: ts(),
+      updatedAt: ts(),
+    },
+    {
+      id: "dbg-assist-legacy",
+      name: "Contrapeso legado (debug)",
+      nameLower: normalize("Contrapeso legado (debug)"),
+      primaryMuscleId: dorsais,
+      secondaryMuscleIds: [],
+      similarIds: [],
+      refWeight: "30",
+      note: "",
+      createdAt: ts(),
+      updatedAt: ts(),
+    }
+  );
+  day.entries.push({ exerciseId: "dbg-gravitron", targetSets: 3, reps: 10 });
+  const today = todayStr();
+  const add = (exerciseId, back, weight) => {
+    const ex = store.exercises.find((e) => e.id === exerciseId);
+    const date = addDaysStr(today, -back);
+    const log = {
+      date,
+      programId: prog.id,
+      dayId: day.id,
+      exerciseId,
+      exerciseName: ex.name,
+      dayName: day.name,
+      programName: prog.name,
+      sets: Array.from({ length: 3 }, () => ({ reps: 10, weight, done: true })),
+    };
+    store.logs.push({ id: logDocId(log), ...log, ts: ts(new Date(date + "T08:00").getTime() + 99 * 60000) });
+  };
+  [[35, -40], [28, -37.5], [21, -35], [14, -30], [7, -25]].forEach(([back, w]) => add("dbg-gravitron", back, w));
+  [[14, 40], [7, 35]].forEach(([back, w]) => add("dbg-assist-legacy", back, w));
+})();
+
+// Debug-only second gym (v8.0): the last two weeks of the first day of the
+// first program were done at Moema (lighter machines), with one finished
+// session there; the day's first exercise has its own Moema ref and note, the
+// others have none (so the card shows "Ref: —" and the "CB:" hint). No rng.
+(function generateMoemaDebug() {
+  const prog = store.programs[0];
+  const day = store.days.find((d) => d.programId === prog.id);
+  const today = todayStr();
+  const since = addDaysStr(today, -14);
+  let lastDate = null;
+  store.logs.forEach((log) => {
+    if (log.dayId !== day.id || log.date < since) return;
+    log.gym = "moema";
+    log.sets = log.sets.map((set) => {
+      const w = Number(set.weight);
+      return Number.isFinite(w) && w > 0 ? { ...set, weight: Math.round((w * 0.8) / 2.5) * 2.5 } : set;
+    });
+    if (!lastDate || log.date > lastDate) lastDate = log.date;
+  });
+  if (lastDate) {
+    store.sessions.push({
+      id: `sess-${lastDate}-${day.id}`,
+      date: lastDate,
+      programId: prog.id,
+      dayId: day.id,
+      dayName: day.name,
+      programName: prog.name,
+      gym: "moema",
+      finishedAt: ts(new Date(lastDate + "T09:30").getTime()),
+    });
+  }
+  const first = store.exercises.find((e) => e.id === day.entries[0].exerciseId);
+  if (first) {
+    const cb = parseRefWeight(first.refWeight);
+    first.gymRefWeights = { moema: String(cb !== null ? Math.round((cb * 0.8) / 2.5) * 2.5 : 30) };
+    first.gymNotes = { moema: "banco pos. 2 (Moema)" };
+  }
+})();
+
+// Debug-only cable pulley types (v8.0): the cable exercises are "macro", and
+// the micro twin of "Tríceps pushdown" already exists (with two logs, so its
+// own history and ref are separate), so the badge, the twin row and the card
+// swap can be checked without creating anything. No rng.
+(function generatePulleyDebug() {
+  store.exercises.forEach((ex) => {
+    if (/polia|pushdown|face pull/i.test(ex.name)) ex.pulley = "macro";
+  });
+  const source = store.exercises.find((e) => e.id === "ex-triceps_pushdown");
+  if (!source) return;
+  const twin = {
+    id: "dbg-triceps_pushdown_micro",
+    ...buildPulleyTwinData(source),
+    pulleyTwinId: source.id,
+    similarIds: [source.id],
+    createdAt: ts(),
+    updatedAt: ts(),
+  };
+  twin.nameLower = normalize(twin.name);
+  twin.gymRefWeights = {};
+  twin.gymNotes = {};
+  twin.refWeight = "12.5";
+  store.exercises.push(twin);
+  source.pulleyTwinId = twin.id;
+  source.similarIds = [...new Set([...(source.similarIds || []), twin.id])];
+  const day = store.days.find((d) => (d.entries || []).some((e) => e.exerciseId === source.id));
+  const prog = day && store.programs.find((p) => p.id === day.programId);
+  if (!day || !prog) return;
+  const today = todayStr();
+  [[10, 10], [3, 12.5]].forEach(([back, weight]) => {
+    const date = addDaysStr(today, -back);
+    const log = {
+      date,
+      programId: prog.id,
+      dayId: day.id,
+      exerciseId: twin.id,
+      exerciseName: twin.name,
+      dayName: day.name,
+      programName: prog.name,
+      sets: Array.from({ length: 3 }, () => ({ reps: 12, weight, done: true })),
+    };
+    store.logs.push({ id: logDocId(log), ...log, gym: DEFAULT_GYM, substitutedForId: null, ts: ts(new Date(date + "T08:00").getTime() + 98 * 60000) });
+  });
 })();
 
 // ---------- listener plumbing (same contract as db.js) ----------
@@ -328,6 +524,14 @@ export async function applyProgram3x({ creates, dayUpdates }) {
   emit.days();
 }
 
+export async function applyUl4xTechniques({ updates }) {
+  (updates || []).forEach(({ dayId, entries }) => {
+    const day = store.days.find((item) => item.id === dayId);
+    if (day) day.entries = entries.map((entry) => ({ ...entry }));
+  });
+  emit.days();
+}
+
 export async function createProgram4x({ creates, program, days, otherProgramIds }) {
   creates.forEach(({ id: eid, name, primaryMuscleId, secondaryMuscleIds }) => {
     const data = {
@@ -408,27 +612,42 @@ export async function deleteCardioType(tid) {
 // ---------- exercises ----------
 
 const exerciseData = (data) => ({
+  ...(data.pulley !== undefined ? { pulley: normalizePulley(data.pulley) } : {}),
+  ...(data.pulleyTwinId !== undefined ? { pulleyTwinId: data.pulleyTwinId || null } : {}),
+  ...(typeof data.helpFlag === "boolean" ? { helpFlag: data.helpFlag } : {}),
+  ...(typeof data.assisted === "boolean" ? { assisted: data.assisted } : {}),
   name: data.name,
   nameLower: normalize(data.name),
   primaryMuscleId: data.primaryMuscleId,
   secondaryMuscleIds: data.secondaryMuscleIds || [],
   similarIds: Array.isArray(data.similarIds) ? [...new Set(data.similarIds.filter(Boolean))] : [],
-  refWeight: data.refWeight || "",
-  note: data.note || "",
+  ...(data.refWeight !== undefined ? { refWeight: data.refWeight || "" } : {}),
+  ...(data.note !== undefined ? { note: data.note || "" } : {}),
+  ...(data.gymRefWeights && typeof data.gymRefWeights === "object" ? { gymRefWeights: data.gymRefWeights } : {}),
+  ...(data.gymNotes && typeof data.gymNotes === "object" ? { gymNotes: data.gymNotes } : {}),
 });
 
+const NEW_EXERCISE_DEFAULTS = { refWeight: "", note: "", pulley: null, pulleyTwinId: null };
+
 export async function createExercise(data) {
-  store.exercises.push({ id: id("ex"), ...exerciseData(data), createdAt: ts(), updatedAt: ts() });
+  store.exercises.push({ id: id("ex"), ...NEW_EXERCISE_DEFAULTS, ...exerciseData(data), createdAt: ts(), updatedAt: ts() });
   emit.exercises();
 }
 export async function createExerciseWithId(eid, data) {
   const existing = store.exercises.find((e) => e.id === eid);
   if (existing) Object.assign(existing, exerciseData(data), { updatedAt: ts() });
-  else store.exercises.push({ id: eid, ...exerciseData(data), createdAt: ts(), updatedAt: ts() });
+  else store.exercises.push({ id: eid, ...NEW_EXERCISE_DEFAULTS, ...exerciseData(data), createdAt: ts(), updatedAt: ts() });
   emit.exercises();
 }
+// Like db.js (field paths): the per-gym maps merge key by key.
 export async function updateExercise(eid, data) {
-  Object.assign(store.exercises.find((e) => e.id === eid), exerciseData(data), { updatedAt: ts() });
+  const exercise = store.exercises.find((e) => e.id === eid);
+  const fields = exerciseData(data);
+  for (const mapName of ["gymRefWeights", "gymNotes"]) {
+    if (!(mapName in fields)) continue;
+    fields[mapName] = { ...(exercise[mapName] || {}), ...fields[mapName] };
+  }
+  Object.assign(exercise, fields, { updatedAt: ts() });
   emit.exercises();
 }
 export async function updateSimilarLink(exerciseId, similarId, linked) {
@@ -446,6 +665,23 @@ export async function updateSimilarLink(exerciseId, similarId, linked) {
   update(similar, exerciseId);
   emit.exercises();
 }
+// Mirrors db.createPulleyTwin: new twin + source link, symmetric similarIds.
+export async function createPulleyTwin(sourceId, twinData) {
+  const source = store.exercises.find((e) => e.id === sourceId);
+  if (!source) throw new Error("Exercise not found");
+  const twinId = id("ex");
+  store.exercises.push({
+    id: twinId,
+    ...NEW_EXERCISE_DEFAULTS,
+    ...exerciseData({ ...twinData, similarIds: [sourceId], pulleyTwinId: sourceId }),
+    createdAt: ts(),
+    updatedAt: ts(),
+  });
+  source.pulleyTwinId = twinId;
+  source.similarIds = [...new Set([...(source.similarIds || []), twinId])];
+  source.updatedAt = ts();
+  emit.exercises();
+}
 export async function deleteExercise(eid, dayPatches) {
   (dayPatches || []).forEach(({ dayId, entries }) => {
     const day = store.days.find((d) => d.id === dayId);
@@ -453,6 +689,7 @@ export async function deleteExercise(eid, dayPatches) {
   });
   store.exercises.forEach((exercise) => {
     exercise.similarIds = (exercise.similarIds || []).filter((id) => id !== eid);
+    if (exercise.pulleyTwinId === eid) exercise.pulleyTwinId = null;
   });
   store.exercises = store.exercises.filter((e) => e.id !== eid);
   emit.days();
@@ -507,7 +744,7 @@ export async function deleteDay(did) {
 
 export async function saveLog(log) {
   const lid = logDocId(log);
-  const data = { id: lid, ...log, ts: ts() };
+  const data = { id: lid, ...log, gym: log.gym || DEFAULT_GYM, ts: ts() };
   const idx = store.logs.findIndex((l) => l.id === lid);
   if (idx >= 0) store.logs[idx] = { ...store.logs[idx], ...data, ts: store.logs[idx].ts };
   else store.logs.push(data);
@@ -522,7 +759,7 @@ export async function deleteLog(lid) {
 
 export async function finishSession(data) {
   const sid = `sess-${data.date}-${data.dayId}`;
-  const session = { id: sid, ...data, finishedAt: ts() };
+  const session = { id: sid, ...data, gym: data.gym || DEFAULT_GYM, finishedAt: ts() };
   const idx = store.sessions.findIndex((item) => item.id === sid);
   if (idx >= 0) store.sessions[idx] = session;
   else store.sessions.push(session);
@@ -536,14 +773,14 @@ export async function unfinishSession(sid) {
 export async function backfillWorkout({ logs, session, refWeightUpdates }) {
   (logs || []).forEach((log) => {
     const lid = logDocId(log);
-    const saved = { id: lid, ...log, substitutedForId: log.substitutedForId || null, ts: ts() };
+    const saved = { id: lid, ...log, gym: log.gym || DEFAULT_GYM, substitutedForId: log.substitutedForId || null, ts: ts() };
     const idx = store.logs.findIndex((item) => item.id === lid);
     if (idx >= 0) store.logs[idx] = saved;
     else store.logs.push(saved);
   });
   if (session) {
     const sid = `sess-${session.date}-${session.dayId}`;
-    const saved = { id: sid, ...session, finishedAt: ts() };
+    const saved = { id: sid, ...session, gym: session.gym || DEFAULT_GYM, finishedAt: ts() };
     const idx = store.sessions.findIndex((item) => item.id === sid);
     if (idx >= 0) store.sessions[idx] = saved;
     else store.sessions.push(saved);
@@ -555,6 +792,19 @@ export async function backfillWorkout({ logs, session, refWeightUpdates }) {
   emit.exercises();
   emit.logs();
   emit.sessions();
+}
+
+export async function flipExerciseWeights(exerciseId, logUpdates, refWeight) {
+  (logUpdates || []).forEach(({ id: lid, sets }) => {
+    const log = store.logs.find((item) => item.id === lid);
+    if (log) log.sets = sets;
+  });
+  if (typeof refWeight === "string") {
+    const exercise = store.exercises.find((item) => item.id === exerciseId);
+    if (exercise) Object.assign(exercise, { refWeight, updatedAt: ts() });
+  }
+  emit.exercises();
+  emit.logs();
 }
 
 export async function moveWorkoutDate({ logs, sessions }) {
@@ -607,10 +857,10 @@ export async function importBackup(data) {
     upsert(store.programs, { ...p, favorite: p.favorite === true, nameLower: normalize(p.name), createdAt: ts() })
   );
   (data.days || []).forEach((d) => upsert(store.days, { ...d }));
-  (data.logs || []).forEach((l) => upsert(store.logs, { ...l, ts: ts() }));
+  (data.logs || []).forEach((l) => upsert(store.logs, { ...l, gym: l.gym || DEFAULT_GYM, ts: ts() }));
   (data.sessions || []).forEach((session) => {
     if (!session.id || !session.date || !session.dayId) return;
-    upsert(store.sessions, { ...session, finishedAt: ts() });
+    upsert(store.sessions, { ...session, gym: session.gym || DEFAULT_GYM, finishedAt: ts() });
   });
   (data.cardio || []).forEach((entry) => upsert(store.cardio, { ...entry, ts: ts() }));
   Object.values(emit).forEach((fn) => fn());

@@ -31,7 +31,7 @@ import {
 } from "./vendor/firebase-firestore.js";
 
 import { firebaseConfig } from "./config.js";
-import { normalize, logDocId } from "./logic.js";
+import { normalize, logDocId, DEFAULT_GYM, normalizePulley } from "./logic.js";
 import { DEFAULT_MUSCLES, DEFAULT_CARDIO_TYPES, SEED_EXERCISES, SEED_PROGRAMS } from "./seed.js";
 
 let app = null;
@@ -253,6 +253,16 @@ export function createProgram4x({ creates, program, days, otherProgramIds }) {
   return batch.commit();
 }
 
+// v8.0 one-time migration: techniques / supersets on the "Upper Lower 4x" days,
+// all in ONE batch. updates: [{dayId, entries}] (full entries arrays).
+export function applyUl4xTechniques({ updates }) {
+  const batch = writeBatch(fs);
+  (updates || []).forEach(({ dayId, entries }) => {
+    batch.update(doc(fs, "days", dayId), { entries });
+  });
+  return batch.commit();
+}
+
 // ---------- cardio types ----------
 
 export function addCardioType(name, order) {
@@ -284,19 +294,38 @@ export function deleteCardioType(id) {
 
 // ---------- exercises ----------
 
-const exerciseData = ({ name, primaryMuscleId, secondaryMuscleIds, similarIds, refWeight, note }) => ({
+// helpFlag and assisted are only written when the caller passes a boolean, so
+// the other updateExercise callers (refWeight migration, progression...) keep
+// them intact.
+// v8.0: refWeight/note are only written when passed (an edit made in another
+// gym must not touch Campo Belo's values), and gymRefWeights/gymNotes (maps
+// gymId -> string) only when passed as objects. createExercise* add the ""
+// defaults for refWeight/note.
+// v8.0: pulley ("macro"|"micro"|null) and pulleyTwinId (id|null) follow the
+// same rule: only written when the caller passes them (undefined = untouched).
+const exerciseData = ({ name, primaryMuscleId, secondaryMuscleIds, similarIds, refWeight, note, helpFlag, assisted, gymRefWeights, gymNotes, pulley, pulleyTwinId }) => ({
+  ...(pulley !== undefined ? { pulley: normalizePulley(pulley) } : {}),
+  ...(pulleyTwinId !== undefined ? { pulleyTwinId: pulleyTwinId || null } : {}),
+  ...(typeof helpFlag === "boolean" ? { helpFlag } : {}),
+  ...(typeof assisted === "boolean" ? { assisted } : {}),
+  ...(refWeight !== undefined ? { refWeight: refWeight || "" } : {}),
+  ...(note !== undefined ? { note: note || "" } : {}),
+  ...(gymRefWeights && typeof gymRefWeights === "object" ? { gymRefWeights } : {}),
+  ...(gymNotes && typeof gymNotes === "object" ? { gymNotes } : {}),
   name,
   nameLower: normalize(name),
   primaryMuscleId,
   secondaryMuscleIds: secondaryMuscleIds || [],
   similarIds: Array.isArray(similarIds) ? [...new Set(similarIds.filter(Boolean))] : [],
-  refWeight: refWeight || "",
-  note: note || "",
   updatedAt: serverTimestamp(),
 });
 
 export function createExercise(data) {
   return setDoc(doc(collection(fs, "exercises")), {
+    refWeight: "",
+    note: "",
+    pulley: null,
+    pulleyTwinId: null,
     ...exerciseData(data),
     createdAt: serverTimestamp(),
   });
@@ -304,13 +333,42 @@ export function createExercise(data) {
 
 export function createExerciseWithId(id, data) {
   return setDoc(doc(fs, "exercises", id), {
+    refWeight: "",
+    note: "",
+    pulley: null,
+    pulleyTwinId: null,
     ...exerciseData(data),
     createdAt: serverTimestamp(),
   });
 }
 
+// The per-gym maps are written through field paths ("gymRefWeights.moema") so
+// editing one gym never overwrites another gym's value.
 export function updateExercise(id, data) {
-  return updateDoc(doc(fs, "exercises", id), exerciseData(data));
+  const fields = exerciseData(data);
+  for (const mapName of ["gymRefWeights", "gymNotes"]) {
+    if (!(mapName in fields)) continue;
+    for (const [gymId, value] of Object.entries(fields[mapName])) {
+      fields[`${mapName}.${gymId}`] = String(value ?? "");
+    }
+    delete fields[mapName];
+  }
+  return updateDoc(doc(fs, "exercises", id), fields);
+}
+
+// Assisted conversion: rewrites the sets of the given logs (logUpdates:
+// [{id, sets}], everything else in the log, ts included, stays untouched) and
+// optionally the exercise's refWeight. Chunked at 400 writes per batch.
+export async function flipExerciseWeights(exerciseId, logUpdates, refWeight) {
+  const writes = (logUpdates || []).map((l) => [doc(fs, "logs", l.id), { sets: l.sets }]);
+  if (typeof refWeight === "string") {
+    writes.unshift([doc(fs, "exercises", exerciseId), { refWeight, updatedAt: serverTimestamp() }]);
+  }
+  for (let i = 0; i < writes.length; i += 400) {
+    const batch = writeBatch(fs);
+    writes.slice(i, i + 400).forEach(([ref, d]) => batch.update(ref, d));
+    await batch.commit();
+  }
 }
 
 // One atomic batch keeps the relation symmetric in both exercise docs.
@@ -328,19 +386,44 @@ export function updateSimilarLink(exerciseId, similarId, linked) {
   return batch.commit();
 }
 
+// v8.0: creates the other-pulley twin of an exercise in ONE batch: the new
+// doc (twinData as built by buildPulleyTwinData; pulleyTwinId = source, the
+// source in its similarIds) plus the source update (pulleyTwinId = new id, the
+// new id in its similarIds). The source keeps everything else untouched.
+export function createPulleyTwin(sourceId, twinData) {
+  const twinRef = doc(collection(fs, "exercises"));
+  const batch = writeBatch(fs);
+  batch.set(twinRef, {
+    refWeight: "",
+    note: "",
+    ...exerciseData({ ...twinData, similarIds: [sourceId], pulleyTwinId: sourceId }),
+    createdAt: serverTimestamp(),
+  });
+  batch.update(doc(fs, "exercises", sourceId), {
+    pulleyTwinId: twinRef.id,
+    similarIds: arrayUnion(twinRef.id),
+    updatedAt: serverTimestamp(),
+  });
+  return batch.commit();
+}
+
 // One batch: remove the exercise from every day that references it, then
 // delete the doc. Logs are left untouched; their name snapshots keep the
 // history and progression charts working.
 // dayPatches: [{ dayId, entries }] with the exercise already filtered out.
 // similarExerciseIds: every loaded exercise whose similarIds references id.
-export function deleteExercise(id, dayPatches, similarExerciseIds) {
+// twinExerciseIds (v8.0): every loaded exercise whose pulleyTwinId is id; its
+// link is cleared in the same write as its similarIds entry (one update per doc).
+export function deleteExercise(id, dayPatches, similarExerciseIds, twinExerciseIds) {
   const batch = writeBatch(fs);
   (dayPatches || []).forEach(({ dayId, entries }) => {
     batch.update(doc(fs, "days", dayId), { entries });
   });
-  (similarExerciseIds || []).forEach((exerciseId) => {
+  const touched = new Set([...(similarExerciseIds || []), ...(twinExerciseIds || [])]);
+  touched.forEach((exerciseId) => {
     batch.update(doc(fs, "exercises", exerciseId), {
       similarIds: arrayRemove(id),
+      ...((twinExerciseIds || []).includes(exerciseId) ? { pulleyTwinId: null } : {}),
       updatedAt: serverTimestamp(),
     });
   });
@@ -420,6 +503,7 @@ export function saveLog(log) {
     exerciseName: log.exerciseName,
     dayName: log.dayName,
     programName: log.programName,
+    gym: log.gym || DEFAULT_GYM,
     sets: log.sets,
     ts: serverTimestamp(),
   });
@@ -438,6 +522,7 @@ export function finishSession(data) {
     dayId: data.dayId,
     dayName: data.dayName,
     programName: data.programName,
+    gym: data.gym || DEFAULT_GYM,
     finishedAt: serverTimestamp(),
   });
 }
@@ -462,6 +547,7 @@ export function backfillWorkout({ logs, session, refWeightUpdates }) {
       exerciseName: log.exerciseName,
       dayName: log.dayName,
       programName: log.programName,
+      gym: log.gym || DEFAULT_GYM,
       sets: log.sets,
       ts: serverTimestamp(),
     });
@@ -473,6 +559,7 @@ export function backfillWorkout({ logs, session, refWeightUpdates }) {
       dayId: session.dayId,
       dayName: session.dayName,
       programName: session.programName,
+      gym: session.gym || DEFAULT_GYM,
       finishedAt: serverTimestamp(),
     });
   }
@@ -563,6 +650,12 @@ export async function importBackup(data) {
       similarIds: Array.isArray(e.similarIds) ? [...new Set(e.similarIds.filter(Boolean))] : [],
       refWeight: e.refWeight || "",
       note: e.note || "",
+      gymRefWeights: e.gymRefWeights && typeof e.gymRefWeights === "object" ? e.gymRefWeights : {},
+      gymNotes: e.gymNotes && typeof e.gymNotes === "object" ? e.gymNotes : {},
+      helpFlag: e.helpFlag === true,
+      assisted: e.assisted === true,
+      pulley: normalizePulley(e.pulley),
+      pulleyTwinId: e.pulleyTwinId || null,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     }]);
@@ -600,6 +693,7 @@ export async function importBackup(data) {
       exerciseName: l.exerciseName || "",
       dayName: l.dayName || "",
       programName: l.programName || "",
+      gym: l.gym || DEFAULT_GYM,
       sets: Array.isArray(l.sets) ? l.sets : [],
       ts: serverTimestamp(),
     }]);
@@ -613,6 +707,7 @@ export async function importBackup(data) {
       dayId: session.dayId,
       dayName: session.dayName || "",
       programName: session.programName || "",
+      gym: session.gym || DEFAULT_GYM,
       finishedAt: serverTimestamp(),
     }]);
   });

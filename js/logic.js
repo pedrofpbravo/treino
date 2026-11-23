@@ -488,6 +488,117 @@ export function resolveProg4x(exercises, muscles) {
   return { creates: [...createsById.values()], days, errors };
 }
 
+// ---------- "Upper Lower 4x" techniques (v8.0 one-time migration) ----------
+// Pure data + resolver. A slot is named by the FIRST candidate name of the
+// slot in PROG4X_DAYS (that slot's ids and candidates do the matching: exact
+// exercise id first, then nameLower). `drop`/`rest` = technique on the last
+// working set; `pairs` = [first, second] adjacent entries become a bi-set.
+export const UL4X_TECHNIQUES = [
+  {
+    dayId: "day-ul4x-upper-a",
+    techniques: [{ slot: "Elevação lateral na polia", technique: { type: "dropset", count: 2, on: "last" } }],
+    pairs: [["Rosca inclinada com halteres", "Tríceps testa na polia com barra reta"]],
+  },
+  {
+    dayId: "day-ul4x-lower-a",
+    techniques: [
+      { slot: "Cadeira extensora máquina", technique: { type: "dropset", count: 2, on: "last" } },
+      { slot: "Cadeira flexora máquina", technique: { type: "restpause", count: 2, on: "last" } },
+    ],
+    pairs: [["Panturrilha no agachamento pendulo", "Abdominal máquina"]],
+  },
+  {
+    dayId: "day-ul4x-upper-b",
+    techniques: [{ slot: "Crucifixo máquina", technique: { type: "dropset", count: 2, on: "last" } }],
+    pairs: [
+      ["Elevação lateral na polia", "Crucifixo inverso no peck deck"],
+      ["Tríceps overhead na polia", "Rosca martelo com halteres"],
+    ],
+  },
+  {
+    dayId: "day-ul4x-lower-b",
+    techniques: [{ slot: "Cadeira flexora unilateral", technique: { type: "dropset", count: 2, on: "last" } }],
+    pairs: [["Adutora máquina", "Panturrilha sentado"]],
+  },
+];
+
+// Returns { updates: [{dayId, entries}], skipped: [{dayId, item, reason}] }.
+// `days` = day docs ({id, entries}); `exercisesById` = Map or object.
+// Only days with a change are returned (entries cloned, never mutated). An
+// entry that ORIGINALLY had technique, supersetWithNext or techNote is never
+// touched; a pair is applied only when both entries sit next to each other.
+export function resolveUl4xTechniques(days, exercisesById) {
+  const getExercise = (id) =>
+    exercisesById && typeof exercisesById.get === "function" ? exercisesById.get(id) : exercisesById?.[id];
+  const daysById = new Map((days || []).map((day) => [day.id, day]));
+  const updates = [];
+  const skipped = [];
+
+  UL4X_TECHNIQUES.forEach((spec) => {
+    const day = daysById.get(spec.dayId);
+    if (!day || !Array.isArray(day.entries)) {
+      skipped.push({ dayId: spec.dayId, item: "day", reason: "day-missing" });
+      return;
+    }
+    const original = day.entries;
+    const next = original.map((entry) => ({ ...entry }));
+    const touched = new Set();
+    const hasAny = (entry) =>
+      !!entry && (entry.technique != null || entry.supersetWithNext != null || entry.techNote != null);
+
+    const findIndex = (slotName) => {
+      const slotDay = PROG4X_DAYS.find((d) => d.id === spec.dayId);
+      const slot = slotDay?.slots.find((s) => (s.candidates || []).some((c) => normalize(c) === normalize(slotName)));
+      if (!slot) return -1;
+      const ids = [...(slot.ids || []), ...(slot.create ? [slot.create.id] : [])];
+      const names = (slot.candidates || []).map(normalize);
+      let idx = original.findIndex((entry) => ids.includes(entry.exerciseId));
+      if (idx < 0) {
+        idx = original.findIndex((entry) => {
+          const ex = getExercise(entry.exerciseId);
+          return !!ex && names.includes(normalize(ex.nameLower || ex.name));
+        });
+      }
+      return idx;
+    };
+
+    spec.techniques.forEach(({ slot, technique }) => {
+      const idx = findIndex(slot);
+      if (idx < 0) {
+        skipped.push({ dayId: spec.dayId, item: slot, reason: "entry-missing" });
+      } else if (hasAny(original[idx]) || touched.has(idx)) {
+        skipped.push({ dayId: spec.dayId, item: slot, reason: "already-set" });
+      } else {
+        next[idx].technique = { ...technique };
+        touched.add(idx);
+      }
+    });
+
+    spec.pairs.forEach(([first, second]) => {
+      const a = findIndex(first);
+      const b = findIndex(second);
+      const label = `${first} + ${second}`;
+      if (a < 0 || b < 0) {
+        skipped.push({ dayId: spec.dayId, item: label, reason: "entry-missing" });
+      } else if (b !== a + 1) {
+        skipped.push({ dayId: spec.dayId, item: label, reason: "not-adjacent" });
+        console.warn(`Upper Lower 4x: "${label}" não estão lado a lado em ${spec.dayId}; bi-set ignorado.`);
+      } else if (
+        hasAny(original[a]) || original[b].supersetWithNext != null || original[a - 1]?.supersetWithNext === true
+      ) {
+        skipped.push({ dayId: spec.dayId, item: label, reason: "already-set" });
+      } else {
+        next[a].supersetWithNext = true;
+        touched.add(a);
+      }
+    });
+
+    if (touched.size > 0) updates.push({ dayId: spec.dayId, entries: next });
+  });
+
+  return { updates, skipped };
+}
+
 // ---------- one-time workout backfill (v7.7) ----------
 // The 2026-10-04 lower-body workout never reached Firestore (the owner did not
 // press "Finalizar treino"). This spec is replayed once at boot, writing what
@@ -735,12 +846,28 @@ export function lastLogFor(logs, exerciseId, beforeDate) {
   return best;
 }
 
+// v8.0: a set that carried an advanced technique keeps `technique` and `drops`
+// (drop set: [{reps, weight}]; rest-pause: [{reps, weight}] at the set weight).
+// Drops are sub-rows of ONE set: they never count as sets nor as weights.
+const cloneDrop = (d) => ({
+  reps: d?.reps === null || d?.reps === undefined || d?.reps === "" || !Number.isFinite(Number(d.reps))
+    ? null : Number(d.reps),
+  weight: d?.weight === null || d?.weight === undefined || d?.weight === "" || !Number.isFinite(Number(d.weight))
+    ? null : Number(d.weight),
+  ...(d?.auto === true ? { auto: true } : {}),
+});
+function cloneTechnique(s) {
+  if ((s?.technique !== "dropset" && s?.technique !== "restpause") || !Array.isArray(s.drops)) return {};
+  return { technique: s.technique, drops: s.drops.map(cloneDrop) };
+}
+
 const cloneSets = (sets) =>
   (Array.isArray(sets) ? sets : []).map((s) => ({
     reps: Number.isFinite(Number(s.reps)) ? Number(s.reps) : null,
     weight: s.weight === null || s.weight === undefined || s.weight === "" ? null : Number(s.weight),
     done: s.done !== false,
     ...(s.warmup === true ? { warmup: true } : {}),
+    ...cloneTechnique(s),
   }));
 
 // Logs written before per-set checks have no `done` field. They remain
@@ -753,14 +880,12 @@ export const CYCLE_START = "2026-09-08";
 
 // Progress is driven only by explicit finished-session documents. Historical
 // sessions stay untouched; the start date is only a read-time cycle boundary.
-export function cycleProgress(programId, days, finished, cycleStart = CYCLE_START) {
-  const programDays = (days || []).filter((day) => day.programId === programId);
-  const daysById = new Map(programDays.map((day) => [day.id, day]));
+// Shared replay: finished sessions of one program, deduped by date|dayId (the
+// earliest finishedAt wins), sorted chronologically; a day already trained in
+// the open cycle is skipped and the cycle closes when every day is trained.
+// Returns cycles oldest first; only the last one can be incomplete.
+function replayCycles(programId, daysById, finished, cycleStart) {
   const total = daysById.size;
-  if (total === 0) {
-    return { trained: new Set(), total, completed: null, currentCycleStart: cycleStart };
-  }
-
   const sessions = new Map();
   for (const record of finished || []) {
     if (
@@ -780,9 +905,9 @@ export function cycleProgress(programId, days, finished, cycleStart = CYCLE_STAR
     }
   }
 
+  const cycles = [];
   let trained = new Set();
   let currentDays = [];
-  let completed = null;
   [...sessions.values()]
     .sort((a, b) =>
       a.date.localeCompare(b.date) || a.stamp - b.stamp || a.dayId.localeCompare(b.dayId)
@@ -796,23 +921,119 @@ export function cycleProgress(programId, days, finished, cycleStart = CYCLE_STAR
         date: session.date,
       });
       if (trained.size === total) {
-        completed = {
-          key: session.key,
-          date: session.date,
-          dayId: session.dayId,
+        cycles.push({
+          complete: true,
           days: currentDays,
-        };
+          lastKey: session.key,
+          lastDate: session.date,
+          lastDayId: session.dayId,
+        });
         trained = new Set();
         currentDays = [];
       }
     });
+  if (currentDays.length > 0) cycles.push({ complete: false, days: currentDays });
+  return cycles;
+}
+
+const programDaysById = (programId, days) =>
+  new Map((days || []).filter((day) => day.programId === programId).map((day) => [day.id, day]));
+
+export function cycleProgress(programId, days, finished, cycleStart = CYCLE_START) {
+  const daysById = programDaysById(programId, days);
+  const total = daysById.size;
+  if (total === 0) {
+    return { trained: new Set(), total, completed: null, currentCycleStart: cycleStart };
+  }
+
+  const cycles = replayCycles(programId, daysById, finished, cycleStart);
+  const open = cycles.length > 0 && !cycles[cycles.length - 1].complete
+    ? cycles[cycles.length - 1]
+    : null;
+  const lastComplete = [...cycles].reverse().find((cycle) => cycle.complete);
+  const completed = lastComplete
+    ? {
+        key: lastComplete.lastKey,
+        date: lastComplete.lastDate,
+        dayId: lastComplete.lastDayId,
+        days: lastComplete.days,
+      }
+    : null;
 
   return {
-    trained,
+    trained: new Set(open ? open.days.map((day) => day.dayId) : []),
     total,
     completed,
     currentCycleStart: completed?.date || cycleStart,
   };
+}
+
+const inclusiveDays = (start, end) => {
+  const a = dateFromStr(start);
+  const b = dateFromStr(end);
+  return Math.round((Date.UTC(b.getFullYear(), b.getMonth(), b.getDate()) -
+    Date.UTC(a.getFullYear(), a.getMonth(), a.getDate())) / 86400000) + 1;
+};
+
+// Every cycle of one program, oldest first, same replay semantics as
+// cycleProgress. The last element may be the open (incomplete) cycle.
+// durationDays counts calendar days inclusive (12/11 -> 20/11 = 9).
+export function cycleHistory(programId, days, finished, cycleStart = CYCLE_START) {
+  const daysById = programDaysById(programId, days);
+  if (daysById.size === 0) return [];
+  return replayCycles(programId, daysById, finished, cycleStart).map((cycle) => {
+    const start = cycle.days[0].date;
+    const end = cycle.days[cycle.days.length - 1].date;
+    return {
+      days: cycle.days,
+      start,
+      end,
+      complete: cycle.complete,
+      durationDays: inclusiveDays(start, end),
+    };
+  });
+}
+
+const MONTH_NAMES = [
+  "janeiro", "fevereiro", "março", "abril", "maio", "junho",
+  "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+];
+
+// Calendar month `offset` months from the month of `today` (offset <= 0 in the
+// UI). `daysCounted` is the month length, or the days elapsed so far (today
+// inclusive) for the current month; it feeds the weekly average.
+export function monthBounds(today, offset = 0) {
+  const t = dateFromStr(today);
+  const first = new Date(t.getFullYear(), t.getMonth() + offset, 1);
+  const length = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  const start = todayStr(first);
+  const end = todayStr(new Date(first.getFullYear(), first.getMonth(), length));
+  const isCurrent = today >= start && today <= end;
+  return {
+    start,
+    end,
+    label: `${MONTH_NAMES[first.getMonth()]} ${first.getFullYear()}`,
+    isCurrent,
+    daysCounted: isCurrent ? t.getDate() : length,
+  };
+}
+
+// Weekly average of a month total: total / (daysCounted / 7).
+export function weeklyAverage(total, daysCounted) {
+  return daysCounted > 0 ? total / (daysCounted / 7) : 0;
+}
+
+// Same counting as weeklyMuscleSets/dailyMuscleSets, restricted to the logs
+// that belong to the given cycle's sessions (date + dayId match).
+export function cycleMuscleSets(logs, exercisesById, cycle) {
+  if (!cycle || !cycle.days.length) return [];
+  const keys = new Set(cycle.days.map((day) => `${day.date}|${day.dayId}`));
+  const own = (logs || []).filter((log) => keys.has(`${log.date}|${log.dayId}`));
+  return muscleSetsRange(own, exercisesById, cycle.start, cycle.end);
+}
+
+export function monthMuscleSets(logs, exercisesById, bounds) {
+  return muscleSetsRange(logs, exercisesById, bounds.start, bounds.end);
 }
 
 // A day entry's rep target is a single number. New docs store `reps`;
@@ -840,9 +1061,151 @@ export function parseDecimal(raw) {
 
 // First number in a refWeight string: "40–42,5 kg" -> 40, "12 kg cada" -> 12,
 // "carga a calibrar" -> null.
+// A leading minus (hyphen-minus or U+2212) right before the number is a sign
+// (assisted exercises store negative weights: "-30" -> -30); a minus that
+// follows a digit is a range dash and is ignored ("40-42" -> 40).
 export function parseRefWeight(refWeight) {
-  const m = String(refWeight || "").replace(",", ".").match(/\d+(\.\d+)?/);
-  return m ? Number(m[0]) : null;
+  const m = String(refWeight || "")
+    .replace(",", ".")
+    .match(/(?:^|[^\d])([-−])?(\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  const n = Number(m[2]);
+  return m[1] ? -n : n;
+}
+
+// Weight text with a real minus sign (U+2212) for negative (assisted) weights.
+export const fmtWeightNum = (w) => String(w).replace("-", "−");
+
+// ---------- gyms (v8.0) ----------
+// The owner trains at two gyms with the same exercises and programs but
+// different machines: each gym has its own references and notes. Campo Belo
+// keeps the original `refWeight`/`note` fields (no migration); other gyms live
+// in `gymRefWeights`/`gymNotes` maps on the exercise. Logs and sessions carry
+// `gym`; records without it are Campo Belo.
+export const GYMS = [
+  { id: "campo-belo", name: "Campo Belo", short: "CB" },
+  { id: "moema", name: "Moema", short: "Moema" },
+];
+export const DEFAULT_GYM = "campo-belo";
+
+export const isGymId = (id) => GYMS.some((gym) => gym.id === id);
+export const gymName = (id) => GYMS.find((gym) => gym.id === id)?.name || id || "";
+export const gymShort = (id) => GYMS.find((gym) => gym.id === id)?.short || id || "";
+
+// The gym of a log/session/draft-like record; missing = default.
+export function logGym(docLike) {
+  const gym = docLike?.gym;
+  return typeof gym === "string" && gym ? gym : DEFAULT_GYM;
+}
+
+export function logsForGym(logs, gymId) {
+  return (Array.isArray(logs) ? logs : []).filter((log) => logGym(log) === gymId);
+}
+
+// Reference weight text of an exercise at a gym. Never falls back to another
+// gym's value: an unset Moema ref is "".
+export function exerciseRefWeight(ex, gymId = DEFAULT_GYM) {
+  if (!ex) return "";
+  if (gymId === DEFAULT_GYM) return ex.refWeight ?? "";
+  const value = ex.gymRefWeights?.[gymId];
+  return value === undefined || value === null ? "" : String(value);
+}
+
+export function exerciseNote(ex, gymId = DEFAULT_GYM) {
+  if (!ex) return "";
+  if (gymId === DEFAULT_GYM) return ex.note ?? "";
+  const value = ex.gymNotes?.[gymId];
+  return value === undefined || value === null ? "" : String(value);
+}
+
+// ---------- cable pulley type (v8.0) ----------
+// A cable exercise can be tied to a pulley type: "macro" (heavier, 2.5 kg
+// steps) or "micro" (lighter, from 1.25 kg). The two weights are not
+// comparable, so each type is its own exercise (twins, `pulleyTwinId`), linked
+// through `similarIds` so the "substituir hoje" mechanism can swap them.
+export const PULLEYS = ["macro", "micro"];
+
+export const normalizePulley = (value) => (PULLEYS.includes(value) ? value : null);
+
+export const oppositePulley = (pulley) =>
+  pulley === "macro" ? "micro" : pulley === "micro" ? "macro" : null;
+
+// Name of the twin: a trailing " (macro)"/" (micro)" is replaced, otherwise
+// the suffix of the target type is appended.
+export function pulleyTwinName(name, targetPulley) {
+  const base = String(name ?? "").replace(/\s*\((?:macro|micro)\)\s*$/i, "").trim();
+  return `${base} (${targetPulley})`;
+}
+
+// Data of the new twin exercise (no id, no timestamps). Muscles and the
+// assisted flag follow the source; refs start empty; the note is the source's
+// Campo Belo note. Returns null when the source has no pulley type.
+export function buildPulleyTwinData(source) {
+  const pulley = oppositePulley(normalizePulley(source?.pulley));
+  if (!pulley) return null;
+  return {
+    name: pulleyTwinName(source.name, pulley),
+    primaryMuscleId: source.primaryMuscleId,
+    secondaryMuscleIds: [...(source.secondaryMuscleIds || [])],
+    assisted: source.assisted === true,
+    helpFlag: false,
+    refWeight: "",
+    note: source.note ?? "",
+    gymRefWeights: {},
+    gymNotes: {},
+    pulley,
+  };
+}
+
+// The existing twin of an exercise (null when none or when it was deleted).
+export function pulleyTwinOf(ex, exercisesById) {
+  const id = ex?.pulleyTwinId;
+  if (!id) return null;
+  const twin = exercisesById && typeof exercisesById.get === "function"
+    ? exercisesById.get(id)
+    : exercisesById?.[id];
+  return twin || null;
+}
+
+// Quick swap offered on a Treino card: the effective exercise (after __subs)
+// has a twin. Returns {targetId, revert, pulley, twin} or null. `revert` means
+// the twin is the card's original exercise, so the swap clears the
+// substitution instead of setting a new one. dayEntryIds: every exercise id
+// already an entry of the day (a twin that is another entry cannot be used).
+export function pulleyQuickSwap(resolved, exercisesById, dayEntryIds) {
+  if (!resolved || resolved.missingSubstitute) return null;
+  const twin = pulleyTwinOf(resolved.exercise, exercisesById);
+  if (!twin || twin.id === resolved.exerciseId) return null;
+  const revert = twin.id === resolved.originalExerciseId;
+  if (!revert && dayEntryIds && dayEntryIds.has(twin.id)) return null;
+  return { targetId: twin.id, revert, pulley: normalizePulley(twin.pulley), twin };
+}
+
+// Sign flip of a plain numeric ref text for the assisted conversion
+// ("30" <-> "-30"); anything else (ranges, free text, empty) is kept.
+export function flipRefWeightText(text, toNegative) {
+  const raw = String(text ?? "").trim();
+  if (!/^[-−]?\d+(?:[.,]\d+)?$/.test(raw)) return text;
+  const n = parseRefWeight(raw);
+  if (n === null || n === 0) return text;
+  if (toNegative ? n > 0 : n < 0) return String(-n);
+  return text;
+}
+
+// Assisted conversion: flips the sign of every set weight that has the "wrong"
+// sign (toNegative: weight > 0 becomes negative; otherwise weight < 0 becomes
+// positive). Everything else in each set is kept. Returns {sets, changed}.
+export function flipSetsWeights(sets, toNegative) {
+  let changed = false;
+  const out = (Array.isArray(sets) ? sets : []).map((set) => {
+    const raw = set?.weight;
+    if (raw === null || raw === undefined || raw === "") return set;
+    const w = Number(raw);
+    if (!Number.isFinite(w) || (toNegative ? !(w > 0) : !(w < 0))) return set;
+    changed = true;
+    return { ...set, weight: -w };
+  });
+  return { sets: out, changed };
 }
 
 export function referenceWeightFor(logs, exerciseId, beforeDate, refWeightStr) {
@@ -860,7 +1223,7 @@ export function flagSuspiciousSets(sets, reference) {
   return (Array.isArray(sets) ? sets : []).reduce((flagged, set, index) => {
     if (set?.weight === null || set?.weight === undefined) return flagged;
     const difference = Math.abs(set.weight - reference);
-    if (difference > 0.25 * reference && difference > 5) {
+    if (difference > 0.25 * Math.abs(reference) && difference > 5) {
       flagged.push({ index, weight: set.weight });
     }
     return flagged;
@@ -880,6 +1243,226 @@ export function prefillSets(entry, refWeightNum = null) {
   const n = Math.max(1, Number(entry?.targetSets) || 3);
   const reps = entryReps(entry);
   return Array.from({ length: n }, () => ({ reps, weight: refWeightNum, done: false }));
+}
+
+// ---------- advanced techniques (v8.0) ----------
+// Day entries may carry: technique ({type: "dropset"|"restpause", count 1..3,
+// on: "last"|"all"}), supersetWithNext (boolean) and techNote (text <= 40).
+// Missing = none. The technique belongs to the entry SLOT (a substitute or
+// pulley twin inherits it). A set carrying a technique stays ONE set; its
+// drops/mini-sets are sub-rows that no weight computation ever reads.
+
+export const TECHNIQUE_TYPES = ["dropset", "restpause"];
+export const TECHNIQUE_MAX_COUNT = 3;
+export const TECH_NOTE_MAX = 40;
+export const SUPERSET_MAX = 3;
+
+export function normalizeTechnique(t) {
+  if (!t || typeof t !== "object" || !TECHNIQUE_TYPES.includes(t.type)) return null;
+  const n = Math.floor(Number(t.count));
+  return {
+    type: t.type,
+    count: Math.min(TECHNIQUE_MAX_COUNT, Math.max(1, Number.isFinite(n) ? n : 1)),
+    on: t.on === "all" ? "all" : "last",
+  };
+}
+
+// The technique fields of an entry, ready to spread into a rebuilt entry
+// (only the ones that are set; never writes empty keys).
+export function entryTechFields(entry) {
+  const out = {};
+  const technique = normalizeTechnique(entry?.technique);
+  if (technique) out.technique = technique;
+  if (entry?.supersetWithNext === true) out.supersetWithNext = true;
+  const note = typeof entry?.techNote === "string" ? entry.techNote.trim().slice(0, TECH_NOTE_MAX) : "";
+  if (note) out.techNote = note;
+  return out;
+}
+
+// "drop ×2" / "rest-pause ×2 · todas"
+export function techniqueLabel(technique) {
+  const t = normalizeTechnique(technique);
+  if (!t) return "";
+  return `${t.type === "dropset" ? "drop" : "rest-pause"} ×${t.count}${t.on === "all" ? " · todas" : ""}`;
+}
+
+// Drops any supersetWithNext that is on the last entry or that would make a
+// group larger than SUPERSET_MAX. Returns a new array (entries cloned only
+// where changed).
+export function sanitizeSupersets(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  let run = 1;
+  return list.map((entry, i) => {
+    if (entry?.supersetWithNext !== true) {
+      run = 1;
+      return entry;
+    }
+    if (i < list.length - 1 && run < SUPERSET_MAX) {
+      run++;
+      return entry;
+    }
+    run = 1;
+    const { supersetWithNext, ...rest } = entry;
+    return rest;
+  });
+}
+
+// Per entry: null, or {letter, kind: "Bi-set"|"Tri-set", pos (1-based), size,
+// first, last, tag: "A1"}. Letters follow the order of the groups in the day.
+export function supersetInfo(entries) {
+  const list = sanitizeSupersets(entries);
+  const out = list.map(() => null);
+  let i = 0;
+  let group = 0;
+  while (i < list.length) {
+    let j = i;
+    while (j < list.length - 1 && list[j].supersetWithNext === true) j++;
+    const size = j - i + 1;
+    if (size >= 2) {
+      const letter = String.fromCharCode(65 + group++);
+      for (let k = i; k <= j; k++) {
+        out[k] = {
+          letter,
+          kind: size === 2 ? "Bi-set" : "Tri-set",
+          pos: k - i + 1,
+          size,
+          first: k === i,
+          last: k === j,
+          tag: `${letter}${k - i + 1}`,
+        };
+      }
+    }
+    i = j + 1;
+  }
+  return out;
+}
+
+// Can "superset with next" be switched ON for entry idx without making a
+// group larger than SUPERSET_MAX? (Switching it off is always allowed.)
+export function canLinkSuperset(entries, idx) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (idx < 0 || idx >= list.length - 1) return false;
+  let left = 1;
+  for (let k = idx - 1; k >= 0 && list[k].supersetWithNext === true; k--) left++;
+  let right = 1;
+  for (let k = idx + 1; k < list.length - 1 && list[k].supersetWithNext === true; k++) right++;
+  return left + right <= SUPERSET_MAX;
+}
+
+// Move one entry; clears supersetWithNext on the moved entry, on the entry that
+// preceded it at the old position and on the one that precedes it at the new
+// position, so a reorder never silently links the wrong exercises. Returns a
+// new array of copies.
+export function moveEntry(entries, from, to) {
+  const list = (Array.isArray(entries) ? entries : []).map((entry) => ({ ...entry }));
+  if (from < 0 || from >= list.length) return list;
+  const clear = (entry) => { if (entry) delete entry.supersetWithNext; };
+  const moved = list[from];
+  clear(list[from - 1]);
+  clear(moved);
+  list.splice(from, 1);
+  const target = Math.max(0, Math.min(list.length, to));
+  list.splice(target, 0, moved);
+  clear(list[target - 1]);
+  return list;
+}
+
+// Remove the entries at the given index; the entry that preceded a removed
+// one stops linking (a group never silently reconnects around a gap).
+export function removeEntryAt(entries, idx) {
+  const list = (Array.isArray(entries) ? entries : []).map((entry) => ({ ...entry }));
+  if (idx < 0 || idx >= list.length) return list;
+  if (list[idx - 1]) delete list[idx - 1].supersetWithNext;
+  list.splice(idx, 1);
+  return list;
+}
+
+export const DROP_FRACTION = 0.2;
+export const dropStep = (pulley) => (pulley === "micro" ? 1.25 : 2.5);
+
+// Prefilled weight of the next drop. Normal: previous - 20%, rounded DOWN to
+// the step (2.5; 1.25 for a micro pulley), never below one step. Assisted
+// (negative weights): MORE assistance, previous - 20% of |ref| rounded to 2.5
+// (more negative). null when there is no previous weight.
+export function nextDropWeight(prev, { assisted = false, pulley = null, refNum = null } = {}) {
+  if (prev === null || prev === undefined || prev === "" || !Number.isFinite(Number(prev))) return null;
+  const p = Number(prev);
+  if (assisted) {
+    const base = Math.abs(refNum !== null && Number.isFinite(refNum) && refNum !== 0 ? refNum : p);
+    const delta = Math.max(2.5, Math.round((DROP_FRACTION * base) / 2.5) * 2.5);
+    return p - delta;
+  }
+  const step = dropStep(pulley);
+  return Math.max(step, Math.floor((p * (1 - DROP_FRACTION)) / step + 1e-9) * step);
+}
+
+// Indexes (in the sets array) of the working sets that carry the technique.
+export function techniqueSetIndexes(technique, sets) {
+  const t = normalizeTechnique(technique);
+  const out = new Set();
+  if (!t) return out;
+  const working = [];
+  (Array.isArray(sets) ? sets : []).forEach((set, i) => { if (!isWarmupSet(set)) working.push(i); });
+  if (working.length === 0) return out;
+  if (t.on === "all") working.forEach((i) => out.add(i));
+  else out.add(working[working.length - 1]);
+  return out;
+}
+
+// Keeps the draft sets in line with the entry's technique: carrying sets get
+// technique + drops (count rows), the others lose them unless a drop already
+// has reps typed. Mutates `sets`; returns true when something changed.
+// Drop rows hold {reps, weight, auto}: `auto` weights follow the set weight.
+export function syncTechniqueSets(technique, sets, ctx = {}) {
+  if (!Array.isArray(sets)) return false;
+  const t = normalizeTechnique(technique);
+  const targets = techniqueSetIndexes(t, sets);
+  let changed = false;
+  sets.forEach((set, i) => {
+    if (!set) return;
+    if (!targets.has(i)) {
+      if (set.technique === undefined && set.drops === undefined) return;
+      const keep = !isWarmupSet(set) && Array.isArray(set.drops) &&
+        set.drops.some((d) => d && d.reps !== null && d.reps !== undefined && d.reps !== "");
+      if (!keep) {
+        delete set.technique;
+        delete set.drops;
+        changed = true;
+      }
+      return;
+    }
+    let drops = set.technique === t.type && Array.isArray(set.drops) ? set.drops : [];
+    if (set.technique === t.type && drops.length === t.count) return;
+    drops = drops.slice(0, t.count);
+    while (drops.length < t.count) {
+      if (t.type === "restpause") {
+        drops.push({ reps: null });
+      } else {
+        const prev = drops.length ? drops[drops.length - 1].weight : set.weight;
+        drops.push({ reps: null, weight: nextDropWeight(prev, ctx), auto: true });
+      }
+    }
+    set.technique = t.type;
+    set.drops = drops;
+    changed = true;
+  });
+  return changed;
+}
+
+// After the parent set's weight changed: untouched (auto) drop weights follow.
+// Returns true when something changed.
+export function refreshAutoDrops(set, ctx = {}) {
+  if (!set || set.technique !== "dropset" || !Array.isArray(set.drops)) return false;
+  let changed = false;
+  let prev = set.weight;
+  set.drops.forEach((drop) => {
+    if (drop.auto === true) {
+      const w = nextDropWeight(prev, ctx);
+      if (w !== drop.weight) { drop.weight = w; changed = true; }
+    }
+    prev = drop.weight;
+  });
+  return changed;
 }
 
 // ---------- warm-up set (v7.8) ----------
@@ -909,23 +1492,26 @@ const WARMUP_LOWER = new Set(["mus-quadriceps", "mus-posterior", "mus-gluteos"])
 // read time, never written. exercisesById may be a Map or a plain object.
 export function warmupEntryIds(entries, exercisesById) {
   const list = Array.isArray(entries) ? entries : [];
+  const getExercise = (id) =>
+    exercisesById && typeof exercisesById.get === "function"
+      ? exercisesById.get(id)
+      : exercisesById?.[id];
+  // assisted (counterweight) exercises never get a warm-up set
+  const isAssisted = (entry) => getExercise(entry?.exerciseId)?.assisted === true;
   if (list.some((entry) => typeof entry?.warmup === "boolean")) {
     return new Set(
       list
-        .filter((entry) => entry?.warmup === true && entry.exerciseId)
+        .filter((entry) => entry?.warmup === true && entry.exerciseId && !isAssisted(entry))
         .map((entry) => entry.exerciseId)
         .slice(0, WARMUP_MAX_PER_DAY)
     );
   }
 
-  const getExercise = (id) =>
-    exercisesById && typeof exercisesById.get === "function"
-      ? exercisesById.get(id)
-      : exercisesById?.[id];
   const primaryOf = (entry) => getExercise(entry?.exerciseId)?.primaryMuscleId || null;
   const inUpper = (id) => WARMUP_PUSH.has(id) || WARMUP_PULL.has(id);
 
   const firstIndex = list.findIndex((entry) => {
+    if (isAssisted(entry)) return false;
     const primary = primaryOf(entry);
     return inUpper(primary) || WARMUP_LOWER.has(primary);
   });
@@ -938,7 +1524,7 @@ export function warmupEntryIds(entries, exercisesById) {
       ? (id) => WARMUP_PUSH.has(id)
       : inUpper;
   const ids = new Set([list[firstIndex].exerciseId]);
-  const second = list.slice(firstIndex + 1).find((entry) => wantsSecond(primaryOf(entry)));
+  const second = list.slice(firstIndex + 1).find((entry) => !isAssisted(entry) && wantsSecond(primaryOf(entry)));
   if (second) ids.add(second.exerciseId);
   return ids;
 }
@@ -1104,12 +1690,23 @@ export function draftAllDone(sets) {
 export function recordedSets(sets) {
   const checked = (Array.isArray(sets) ? sets : []).filter(draftSetDone);
   if (!checked.some((s) => !isWarmupSet(s))) return [];
-  const mapped = checked.map((s) => ({
-    reps: Number.isFinite(Number(s.reps)) ? Number(s.reps) : null,
-    weight: s.weight === null || s.weight === undefined || s.weight === "" ? null : Number(s.weight),
-    done: true,
-    ...(isWarmupSet(s) ? { warmup: true } : {}),
-  }));
+  const mapped = checked.map((s) => {
+    const base = {
+      reps: Number.isFinite(Number(s.reps)) ? Number(s.reps) : null,
+      weight: s.weight === null || s.weight === undefined || s.weight === "" ? null : Number(s.weight),
+      done: true,
+      ...(isWarmupSet(s) ? { warmup: true } : {}),
+    };
+    // technique sub-rows: empty-reps rows are left out; none left = a normal set
+    if (!isWarmupSet(s) && (s.technique === "dropset" || s.technique === "restpause") && Array.isArray(s.drops)) {
+      const drops = s.drops
+        .map(cloneDrop)
+        .filter((d) => d.reps !== null)
+        .map((d) => ({ reps: d.reps, weight: s.technique === "restpause" ? base.weight : d.weight }));
+      if (drops.length > 0) return { ...base, technique: s.technique, drops };
+    }
+    return base;
+  });
   return [...mapped.filter(isWarmupSet), ...mapped.filter((s) => !isWarmupSet(s))];
 }
 
@@ -1125,7 +1722,7 @@ export function targetLabel(entry) {
   return `${entry.targetSets}×${entryReps(entry)}`;
 }
 
-const fmtKg = (w) => `${String(w)}kg`;
+const fmtKg = (w) => `${fmtWeightNum(w)}kg`;
 
 // Structured set summaries for renderers that style weight and reps separately.
 // Weightless sets keep their useful reps value on its own.
@@ -1136,16 +1733,34 @@ export function setsParts(sets) {
     weight: s.weight === null ? "" : fmtKg(s.weight),
     reps: s.reps === null ? "?" : String(s.reps),
     warmup: isWarmupSet(s),
+    extra: techniqueExtra(s),
   }));
 }
 
+// "↓8×32kg ↓6×25kg" (drop set) or "+ 4 + 3 rp" (rest-pause) to follow a set's
+// own text; "" for a normal set. Weights keep the assisted minus sign.
+export function techniqueExtra(set) {
+  if (!set || !Array.isArray(set.drops) || set.drops.length === 0) return "";
+  const drops = set.drops.map(cloneDrop).filter((d) => d.reps !== null);
+  if (drops.length === 0) return "";
+  if (set.technique === "restpause") {
+    return `${drops.map((d) => `+ ${d.reps}`).join(" ")} rp`;
+  }
+  if (set.technique === "dropset") {
+    return drops.map((d) => (d.weight !== null ? `↓${d.reps}×${fmtKg(d.weight)}` : `↓${d.reps}`)).join(" ");
+  }
+  return "";
+}
+
 // Plain-text equivalent used by history, summaries and catalog rows.
-// The warm-up set reads "Aq 12×25kg".
+// The warm-up set reads "Aq 12×25kg"; a technique set reads
+// "10×40kg ↓8×32kg ↓6×25kg" or "10×40kg + 4 + 3 rp".
 export function setsLabel(sets) {
   return setsParts(sets)
     .map((s) => {
       const text = s.weight ? `${s.reps}×${s.weight}` : s.reps;
-      return s.warmup ? `Aq ${text}` : text;
+      const full = s.extra ? `${text} ${s.extra}` : text;
+      return s.warmup ? `Aq ${full}` : full;
     })
     .join(" · ");
 }
@@ -1180,6 +1795,7 @@ export function groupSessions(logs) {
     s.logs.push(log);
     if (log.dayName) s.dayName = log.dayName;
     if (log.programName) s.programName = log.programName;
+    s.gym = logGym(log);
   }
   const sessions = [...map.values()];
   sessions.forEach((s) => s.logs.sort((a, b) => tsMillis(a) - tsMillis(b)));
@@ -1198,6 +1814,7 @@ export function exerciseHistory(logs, exerciseId) {
     .map((log) => ({
       id: log.id,
       date: log.date,
+      gym: logGym(log),
       dayName: log.dayName || "",
       programName: log.programName || "",
       sets: cloneSets(log.sets).map((s) => ({
@@ -1205,6 +1822,7 @@ export function exerciseHistory(logs, exerciseId) {
         reps: s.reps === null ? "?" : String(s.reps),
         done: s.done,
         warmup: isWarmupSet(s),
+        extra: techniqueExtra(s),
       })),
     }));
 }
@@ -1420,12 +2038,14 @@ export const sortExercises = (list) =>
 
 // Numeric weight of a checked, non-warm-up set, or null. A missing `done`
 // counts as done (legacy logs); an explicit false is pending and ignored.
-function workingWeight(set) {
+// For assisted exercises (negative weights, 0 = no assistance) every finite
+// weight counts; otherwise only weight > 0.
+function workingWeight(set, assisted = false) {
   if (!set || set.done === false || isWarmupSet(set)) return null;
   const raw = set.weight;
   if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") return null;
   const weight = Number(raw);
-  return Number.isFinite(weight) && weight > 0 ? weight : null;
+  return Number.isFinite(weight) && (assisted || weight > 0) ? weight : null;
 }
 
 const round2 = (n) => Math.round(n * 100) / 100;
@@ -1434,9 +2054,9 @@ const round2 = (n) => Math.round(n * 100) / 100;
 // least 2 working sets (the SECOND highest weight); a single weighted set is
 // its own load. [60,65,62.5] -> 62.5, [60,60,60] -> 60, [65,60] -> 60,
 // [70] -> 70. Warm-up, pending and weightless sets are ignored; none -> null.
-export function workingLoad(sets) {
+export function workingLoad(sets, assisted = false) {
   const weights = (Array.isArray(sets) ? sets : [])
-    .map(workingWeight)
+    .map((set) => workingWeight(set, assisted))
     .filter((weight) => weight !== null)
     .sort((a, b) => b - a);
   if (weights.length === 0) return null;
@@ -1455,20 +2075,22 @@ export function refProposals(plans) {
   const byExercise = new Map();
   for (const plan of plans || []) {
     if (!plan?.exerciseId) continue;
+    const assisted = plan.assisted === true;
     const parsed = parseRefWeight(plan.refWeight);
-    const from = parsed !== null && parsed > 0 ? parsed : null;
+    const from = parsed !== null && (assisted || parsed > 0) ? parsed : null;
     const weights = (Array.isArray(plan.sets) ? plan.sets : [])
-      .map(workingWeight)
+      .map((set) => workingWeight(set, assisted))
       .filter((weight) => weight !== null);
     const above = from === null ? weights : weights.filter((weight) => weight > from);
     if (above.length < 2) {
       byExercise.set(plan.exerciseId, null);
       continue;
     }
-    const to = workingLoad(plan.sets);
+    const to = workingLoad(plan.sets, assisted);
     byExercise.set(plan.exerciseId, {
       exerciseId: plan.exerciseId,
       name: plan.name || plan.exerciseId,
+      assisted,
       from,
       to,
       delta: from === null ? null : round2(to - from),
@@ -1506,10 +2128,23 @@ export function loadInsights(logs, exercisesById, today) {
       ? exercisesById.get(id)
       : exercisesById?.[id];
 
+  // assisted = the catalog flag; a deleted exercise falls back to "has any
+  // negative weight in its logs"
+  const negativeIds = new Set();
+  for (const log of logs || []) {
+    if ((log?.sets || []).some((s) => Number(s?.weight) < 0 && s?.weight !== null)) {
+      negativeIds.add(log.exerciseId);
+    }
+  }
+  const isAssisted = (id) => {
+    const ex = getExercise(id);
+    return ex ? ex.assisted === true : negativeIds.has(id);
+  };
+
   const byExercise = new Map();
   for (const log of logs || []) {
     if (!log?.exerciseId || !log.date) continue;
-    const load = workingLoad(log.sets);
+    const load = workingLoad(log.sets, isAssisted(log.exerciseId));
     if (load === null) continue;
     let entry = byExercise.get(log.exerciseId);
     if (!entry) {
@@ -1542,6 +2177,7 @@ export function loadInsights(logs, exercisesById, today) {
           date: session.date,
           exerciseId,
           name,
+          assisted: isAssisted(exerciseId),
           from: best,
           to: session.load,
           delta: round2(session.load - best),
@@ -1555,15 +2191,19 @@ export function loadInsights(logs, exercisesById, today) {
     const sinceLast = todayNumber - dayNumber(last.date);
     const days = todayNumber - dayNumber(bestDate);
     const sessionsSince = sessions.filter((session) => session.date >= bestDate).length;
+    const assisted = isAssisted(exerciseId);
+    // an assisted exercise already at 0 (no counterweight) cannot go lighter
+    if (assisted && best >= 0) continue;
     if (sinceLast <= STALL_RECENT_DAYS && days >= STALL_MIN_DAYS && sessionsSince >= 2) {
       stalled.push({
         exerciseId,
         name,
+        assisted,
         load: best,
         since: bestDate,
         days,
         sessions: sessionsSince,
-        suggestion: round2(best + STALL_STEP),
+        suggestion: assisted ? Math.min(0, round2(best + STALL_STEP)) : round2(best + STALL_STEP),
       });
     }
   }

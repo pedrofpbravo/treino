@@ -89,7 +89,13 @@
       <!-- TREINO -->
       <section id="tab-treino" class="tab">
         <header class="tab-header">
-          <h2>Treino</h2>
+          <div class="tab-title-row">
+            <h2>Treino</h2>
+            <div class="gym-picker">
+              <button id="gym-btn" class="chip" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Academia">📍 Campo Belo ▾</button>
+              <ul id="gym-list" class="filter-popover" role="listbox" aria-label="Academia" hidden></ul>
+            </div>
+          </div>
           <div class="program-row">
             <select id="program-select" aria-label="Programa"></select>
             <button id="btn-programs" class="btn ghost small" type="button">Gerenciar</button>
@@ -169,6 +175,7 @@
         </div>
 
         <div id="hist-progresso" hidden>
+          <p id="prog-gym" class="hint gym-view-label"></p>
           <label class="field">
             <span>Exercício</span>
             <select id="prog-exercise"></select>
@@ -184,6 +191,7 @@
         </div>
 
         <div id="hist-cargas" hidden>
+          <p id="cargas-gym" class="hint gym-view-label"></p>
           <section class="group">
             <div class="group-head"><span>Mesma carga há +30 dias</span></div>
             <ul id="cargas-stalled-list" class="group-items"></ul>
@@ -202,8 +210,10 @@
         <header class="tab-header">
           <h2>Séries</h2>
           <div id="series-view-seg" class="seg-control">
-            <button class="seg-btn active" data-view="week" type="button">Semana</button>
             <button class="seg-btn" data-view="day" type="button">Dia</button>
+            <button class="seg-btn active" data-view="week" type="button">Semana</button>
+            <button class="seg-btn" data-view="month" type="button">Mês</button>
+            <button class="seg-btn" data-view="cycle" type="button">Ciclo</button>
           </div>
           <div class="series-week-nav" aria-label="Navegação de séries">
             <button id="series-prev" class="series-week-btn" type="button" aria-label="Semana anterior">‹</button>
@@ -212,6 +222,7 @@
           </div>
         </header>
 
+        <p id="series-cycle-days" class="series-cycle-days" hidden></p>
         <div id="series-card" class="card">
           <ul id="series-list" class="rows series-rows"></ul>
         </div>
@@ -364,15 +375,41 @@
         </div>
       </div>
       <label class="field">
-        <span>Peso de referência</span>
+        <span id="ex-refweight-label">Peso de referência</span>
         <span class="input-unit">
+          <span id="ex-refweight-minus" class="input-unit-label input-minus" hidden>−</span>
           <input id="ex-refweight" type="text" inputmode="decimal" autocomplete="off" placeholder="0">
           <span class="input-unit-label">kg</span>
         </span>
       </label>
       <label class="field">
-        <span>Comentário (posição da máquina, ajustes…)</span>
+        <span id="ex-note-label">Comentário (posição da máquina, ajustes…)</span>
         <textarea id="ex-note" maxlength="500" rows="3" placeholder="ex.: banco pós. 5; halteres"></textarea>
+      </label>
+      <p id="ex-gym-hint" class="hint gym-field-hint" hidden></p>
+      <label class="field">
+        <span>Polia</span>
+        <select id="ex-pulley">
+          <option value="">—</option>
+          <option value="macro">Macro (pesada, passos de 2.5)</option>
+          <option value="micro">Micro (leve, a partir de 1.25)</option>
+        </select>
+      </label>
+      <button type="button" id="btn-pulley-twin-create" class="btn ghost pulley-twin-create" hidden></button>
+      <button type="button" id="btn-pulley-twin-open" class="link-row" hidden>
+        <span class="link-row-main">
+          <span class="link-row-label">Versão na outra polia</span>
+          <span class="link-row-sub" id="pulley-twin-sub"></span>
+        </span>
+        <span class="link-row-chev" aria-hidden="true">›</span>
+      </button>
+      <label class="field help-flag-field">
+        <input id="ex-helpflag" type="checkbox">
+        <span>🚩 Pedir ajuda / correção ao professor</span>
+      </label>
+      <label class="field help-flag-field">
+        <input id="ex-assisted" type="checkbox">
+        <span>Assistido (contrapeso: mais kg = mais fácil)</span>
       </label>
       <p id="ex-error" class="form-error" hidden></p>
       <div class="sheet-actions">
@@ -439,15 +476,33 @@
         </label>
       </div>
       <label class="field">
-        <span>Peso de referência</span>
+        <span id="det-refweight-label">Peso de referência</span>
         <span class="input-unit">
+          <span id="det-refweight-minus" class="input-unit-label input-minus" hidden>−</span>
           <input id="det-refweight" type="text" inputmode="decimal" autocomplete="off" placeholder="0">
           <span class="input-unit-label">kg</span>
         </span>
       </label>
       <label class="field">
-        <span>Comentário (posição da máquina, ajustes…)</span>
+        <span id="det-note-label">Comentário (posição da máquina, ajustes…)</span>
         <textarea id="det-note" maxlength="500" rows="3"></textarea>
+      </label>
+      <p id="det-gym-hint" class="hint gym-field-hint" hidden></p>
+      <label class="field">
+        <span>Polia</span>
+        <select id="det-pulley">
+          <option value="">—</option>
+          <option value="macro">Macro (pesada, passos de 2.5)</option>
+          <option value="micro">Micro (leve, a partir de 1.25)</option>
+        </select>
+      </label>
+      <label class="field help-flag-field">
+        <input id="det-helpflag" type="checkbox">
+        <span>🚩 Pedir ajuda / correção ao professor</span>
+      </label>
+      <label class="field help-flag-field">
+        <input id="det-assisted" type="checkbox">
+        <span>Assistido (contrapeso: mais kg = mais fácil)</span>
       </label>
       <div class="sheet-actions">
         <span class="spacer"></span>

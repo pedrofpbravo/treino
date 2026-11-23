@@ -24,6 +24,7 @@ import {
   fmtDateWeekday,
   draftHasRecordableSets,
   pendingRecoveries,
+  parseDraftKey,
   addDaysStr,
   weekStartStr,
   weekRangeLabel,
@@ -45,10 +46,17 @@ import {
   WARMUP_MAX_PER_DAY,
   WARMUP_REST_SECS,
   cycleProgress,
+  cycleHistory,
+  cycleMuscleSets,
+  monthBounds,
+  monthMuscleSets,
+  weeklyAverage,
   entryReps,
   normalizeDecimalInput,
   parseDecimal,
   parseRefWeight,
+  fmtWeightNum,
+  flipSetsWeights,
   referenceWeightFor,
   flagSuspiciousSets,
   MAX_SETS,
@@ -71,12 +79,39 @@ import {
   sortProgramsFavoriteFirst,
   favoriteProgramId,
   sortExercises,
+  GYMS,
+  DEFAULT_GYM,
+  isGymId,
+  gymName,
+  logGym,
+  logsForGym,
+  exerciseRefWeight,
+  exerciseNote,
+  flipRefWeightText,
+  normalizePulley,
+  oppositePulley,
+  buildPulleyTwinData,
+  pulleyTwinOf,
+  pulleyQuickSwap,
+  TECH_NOTE_MAX,
+  entryTechFields,
+  normalizeTechnique,
+  techniqueLabel,
+  sanitizeSupersets,
+  supersetInfo,
+  canLinkSuperset,
+  moveEntry,
+  removeEntryAt,
+  syncTechniqueSets,
+  refreshAutoDrops,
+  nextDropWeight,
+  resolveUl4xTechniques,
 } from "./logic.js";
 import { lineChart, barChart } from "./charts.js";
 
 // Shown in Ajustes so anyone can tell which deploy a phone is running.
 // Keep in sync with CACHE in sw.js.
-const APP_VERSION = "v7.9";
+const APP_VERSION = "v8.0";
 
 const $ = (id) => document.getElementById(id);
 
@@ -139,6 +174,15 @@ function pruneDrafts(today) {
 
 const draftKeyOf = (date, dayId) => `${date}|${dayId}`;
 
+// v8.0: a draft carries the gym it is being trained at as reserved metadata
+// (`__gym`, like `__subs`/`__entries`): it never counts as exercise sets.
+// Drafts from before the gym selector have none: a draft dated today follows
+// the current gym, an older one (recovery flow) is Campo Belo.
+const newDayDraft = () => ({ __gym: state.gym });
+const draftIsEmpty = (dayDraft) => Object.keys(dayDraft).every((key) => key === "__gym");
+const draftGym = (dayDraft, date) =>
+  isGymId(dayDraft?.__gym) ? dayDraft.__gym : date === todayStr() ? state.gym : DEFAULT_GYM;
+
 function dayDraftFor(date, dayId) {
   const dayDraft = drafts[draftKeyOf(date, dayId)];
   return dayDraft && typeof dayDraft === "object" && !Array.isArray(dayDraft) ? dayDraft : null;
@@ -151,7 +195,7 @@ function draftSetsFor(date, dayId, exerciseId) {
 
 function setDraftSets(date, dayId, exerciseId, sets) {
   const key = draftKeyOf(date, dayId);
-  if (!drafts[key]) drafts[key] = {};
+  if (!drafts[key]) drafts[key] = newDayDraft();
   drafts[key][exerciseId] = sets;
   saveDrafts();
 }
@@ -159,7 +203,7 @@ function setDraftSets(date, dayId, exerciseId, sets) {
 function setDraftSubstitution(date, dayId, originalExerciseId, substituteExerciseId) {
   const key = draftKeyOf(date, dayId);
   if (substituteExerciseId) {
-    if (!dayDraftFor(date, dayId)) drafts[key] = {};
+    if (!dayDraftFor(date, dayId)) drafts[key] = newDayDraft();
     const subs = drafts[key].__subs;
     if (!subs || typeof subs !== "object" || Array.isArray(subs)) drafts[key].__subs = {};
     drafts[key].__subs[originalExerciseId] = substituteExerciseId;
@@ -169,7 +213,7 @@ function setDraftSubstitution(date, dayId, originalExerciseId, substituteExercis
       delete dayDraft.__subs[originalExerciseId];
       if (Object.keys(dayDraft.__subs).length === 0) delete dayDraft.__subs;
     }
-    if (dayDraft && Object.keys(dayDraft).length === 0) delete drafts[key];
+    if (dayDraft && draftIsEmpty(dayDraft)) delete drafts[key];
   }
   saveDrafts();
 }
@@ -177,12 +221,12 @@ function setDraftSubstitution(date, dayId, originalExerciseId, substituteExercis
 function setDraftEntries(date, dayId, entries) {
   const key = draftKeyOf(date, dayId);
   if (entries != null) {
-    if (!dayDraftFor(date, dayId)) drafts[key] = {};
+    if (!dayDraftFor(date, dayId)) drafts[key] = newDayDraft();
     drafts[key].__entries = entries;
   } else {
     const dayDraft = dayDraftFor(date, dayId);
     if (dayDraft) delete dayDraft.__entries;
-    if (dayDraft && Object.keys(dayDraft).length === 0) delete drafts[key];
+    if (dayDraft && draftIsEmpty(dayDraft)) delete drafts[key];
   }
   saveDrafts();
 }
@@ -192,7 +236,7 @@ function discardDraftSets(date, dayId, exerciseId) {
   const dayDraft = dayDraftFor(date, dayId);
   if (!dayDraft) return;
   delete dayDraft[exerciseId];
-  if (Object.keys(dayDraft).length === 0) delete drafts[key];
+  if (draftIsEmpty(dayDraft)) delete drafts[key];
 }
 
 function dayDraftStarted(date, dayId) {
@@ -210,9 +254,22 @@ function workoutStarted(date, dayId) {
   return stored === `${date}|${dayId}`;
 }
 
+// ---------- gym (v8.0) ----------
+
+const GYM_KEY = "gym:academia";
+function readStoredGym() {
+  try {
+    const stored = localStorage.getItem(GYM_KEY);
+    return isGymId(stored) ? stored : DEFAULT_GYM;
+  } catch {
+    return DEFAULT_GYM;
+  }
+}
+
 // ---------- state ----------
 
 const state = {
+  gym: readStoredGym(), // current gym id (see GYMS in logic.js)
   muscles: [], // sorted by order
   exercises: [],
   exercisesById: new Map(),
@@ -233,6 +290,8 @@ const state = {
   seriesView: "week",
   seriesWeekOffset: 0,
   seriesDayOffset: 0,
+  seriesMonthOffset: 0,
+  seriesCycleOffset: 0, // 0 = newest cycle; grows towards older ones
   seriesOpenMuscleId: null,
   progExerciseId: null,
   editingExerciseId: null,
@@ -321,7 +380,16 @@ function maybePromptRecovery() {
 function currentFinishTarget() {
   const day = currentDay();
   if (!day) return null;
-  return { day, program: currentProgram(), date: todayStr(), key: null, recovery: false, entries: null };
+  const date = todayStr();
+  return {
+    day,
+    program: currentProgram(),
+    date,
+    key: null,
+    recovery: false,
+    entries: null,
+    gym: draftGym(dayDraftFor(date, day.id), date),
+  };
 }
 
 function recoveryTarget({ key, date, dayId }) {
@@ -347,7 +415,7 @@ function recoveryTarget({ key, date, dayId }) {
   ];
   const day = catalogDay || { id: dayId, name: "Treino", programId: null, entries };
   const program = day.programId ? state.programs.find((p) => p.id === day.programId) || null : null;
-  return { day, program, date, key, recovery: true, entries };
+  return { day, program, date, key, recovery: true, entries, gym: draftGym(dayDraft, date) };
 }
 
 function showRecovery(rec) {
@@ -355,7 +423,9 @@ function showRecovery(rec) {
   const isNew = !recovery || recovery.key !== rec.key;
   recovery = { ...rec, target, discardArmed: isNew ? false : recovery.discardArmed };
 
-  $("recover-sub").textContent = `${target.day.name} · ${fmtDateWeekday(rec.date)}`;
+  $("recover-sub").textContent =
+    `${target.day.name} · ${fmtDateWeekday(rec.date)}` +
+    (target.gym !== DEFAULT_GYM ? ` · ${gymName(target.gym)}` : "");
   const ul = $("recover-list");
   ul.innerHTML = "";
   let recordable = 0;
@@ -436,14 +506,122 @@ const finishedSession = (date, dayId) =>
 function refWeightLabel(refWeight) {
   if (!refWeight) return "";
   const value = String(refWeight).trim();
-  const parsed = parseDecimal(value);
-  return /^\d+(?:[.,]\d+)?$/.test(value) && parsed !== null ? `${String(parsed)}kg` : value;
+  const parsed = parseRefWeight(value);
+  return /^[-\u2212]?\d+(?:[.,]\d+)?$/.test(value) && parsed !== null
+    ? `${fmtWeightNum(parsed)}kg`
+    : value;
 }
 
-function numericRefWeight(id) {
+// The weight field holds a magnitude: assisted (counterweight) exercises show
+// a fixed minus sign before it and store the negative value.
+function numericRefWeight(id, assisted = false) {
   const normalized = normalizeDecimalInput($(id).value.trim());
   const value = parseDecimal(normalized);
-  return normalized === "" || value === null ? "" : String(Math.max(0, value));
+  if (normalized === "" || value === null) return "";
+  const magnitude = Math.max(0, value);
+  return String(assisted && magnitude > 0 ? -magnitude : magnitude);
+}
+
+// Text for the refWeight field: the magnitude for assisted exercises with a
+// plain numeric reference, the stored text otherwise.
+function refWeightFieldValue(ex, gymId = state.gym) {
+  const raw = String(exerciseRefWeight(ex, gymId) || "");
+  if (ex?.assisted === true && /^[-\u2212]?\d+(?:[.,]\d+)?$/.test(raw.trim())) {
+    return String(Math.abs(parseRefWeight(raw)));
+  }
+  return raw;
+}
+
+// Edit sheets (v8.0): the ref and note fields belong to the CURRENT gym. In
+// another gym their labels say so and a hint shows Campo Belo's values.
+function applyGymFieldLabels(prefix, ex) {
+  const other = state.gym !== DEFAULT_GYM;
+  const suffix = other ? ` (${gymName(state.gym)})` : "";
+  $(`${prefix}-refweight-label`).textContent = `Peso de referência${suffix}`;
+  $(`${prefix}-note-label`).textContent = other
+    ? `Comentário (${gymName(state.gym)})`
+    : "Comentário (posição da máquina, ajustes…)";
+  const hint = $(`${prefix}-gym-hint`);
+  hint.hidden = !other || !ex;
+  if (hint.hidden) return;
+  const ref = refWeightLabel(exerciseRefWeight(ex, DEFAULT_GYM));
+  const note = exerciseNote(ex, DEFAULT_GYM).replace(/\n/g, " · ");
+  hint.textContent = `${gymName(DEFAULT_GYM)}: ${ref || "—"}${note ? ` · ${note}` : ""}`;
+}
+
+// The ref/note part of an exercise save. The current gym's values come from
+// the form; the other gym's fields are never part of the write (the per-gym
+// maps are written key by key in db.updateExercise). Only a change of the
+// "Assistido" flag also flips the sign of the other gyms' stored refs, so every
+// gym keeps the same sign convention.
+function buildGymRefData(ex, refText, noteText, newAssisted) {
+  const gym = state.gym;
+  const toggled = !!ex && (ex.assisted === true) !== newAssisted;
+  const flippedOthers = (map) => {
+    const out = {};
+    Object.keys(map || {}).forEach((id) => {
+      if (id === gym) return;
+      const flipped = flipRefWeightText(map[id], newAssisted);
+      if (flipped !== map[id]) out[id] = flipped;
+    });
+    return out;
+  };
+  if (gym === DEFAULT_GYM) {
+    const data = { refWeight: refText, note: noteText };
+    if (toggled) {
+      const others = flippedOthers(ex.gymRefWeights);
+      if (Object.keys(others).length > 0) data.gymRefWeights = others;
+    }
+    return data;
+  }
+  const data = { gymRefWeights: { [gym]: refText }, gymNotes: { [gym]: noteText } };
+  if (toggled) {
+    const base = flipRefWeightText(ex.refWeight, newAssisted);
+    if (base !== ex.refWeight) data.refWeight = base;
+    Object.assign(data.gymRefWeights, flippedOthers(ex.gymRefWeights));
+  }
+  return data;
+}
+
+// Wires an exercise sheet's "Assistido" checkbox to its minus adornment.
+function syncAssistedMinus(checkboxId, minusId) {
+  $(minusId).hidden = !$(checkboxId).checked;
+}
+
+// Turning `assisted` on or off: offers to flip the sign of the old logs (and of
+// the weights of that exercise in local drafts). window.confirm, like the
+// other confirmations of the app. No logs with the old sign -> no question.
+function offerAssistedConversion(ex, newAssisted) {
+  if (!ex || (ex.assisted === true) === newAssisted) return;
+  const updates = [];
+  state.logs
+    .filter((log) => log.exerciseId === ex.id)
+    .forEach((log) => {
+      const { sets, changed } = flipSetsWeights(log.sets, newAssisted);
+      if (changed) updates.push({ id: log.id, sets });
+    });
+  if (updates.length === 0) return;
+  const word = newAssisted ? "negativo" : "positivo";
+  if (!confirm(`Converter ${updates.length} registros antigos para ${word}?`)) return;
+  db.flipExerciseWeights(ex.id, updates).catch(() => toast("Erro ao converter registros."));
+  let draftsChanged = false;
+  Object.values(drafts).forEach((dayDraft) => {
+    if (!dayDraft || typeof dayDraft !== "object") return;
+    Object.keys(dayDraft).forEach((key) => {
+      if (key.startsWith("__") || !Array.isArray(dayDraft[key])) return;
+      const effective = dayDraft.__subs?.[key] || key;
+      if (effective !== ex.id) return;
+      const { sets, changed } = flipSetsWeights(dayDraft[key], newAssisted);
+      if (changed) {
+        dayDraft[key] = sets;
+        draftsChanged = true;
+      }
+    });
+  });
+  if (draftsChanged) {
+    saveDrafts();
+    renderTreino();
+  }
 }
 
 // ---------- treino ----------
@@ -481,6 +659,7 @@ function selectProgram(programId) {
   if (!state.programs.some((p) => p.id === programId)) return false;
   state.reorderMode = false;
   state.programId = programId;
+  state.seriesCycleOffset = 0; // Séries > Ciclo opens on the newest cycle of the new program
   localStorage.setItem("gym:program", programId);
   const days = daysOf(programId);
   const remembered = readDayByProgram()[programId];
@@ -512,6 +691,7 @@ function selectDefaults() {
   // Heal stale localStorage selections (deleted program/day).
   if (!currentProgram()) {
     state.programId = state.programs[0]?.id || null;
+    state.seriesCycleOffset = 0;
     localStorage.setItem("gym:program", state.programId || "");
   }
   const days = state.programId ? daysOf(state.programId) : [];
@@ -523,7 +703,66 @@ function selectDefaults() {
   }
 }
 
+// ---------- gym picker (Treino header) ----------
+
+function setGymPickerOpen(open) {
+  $("gym-list").hidden = !open;
+  $("gym-btn").setAttribute("aria-expanded", String(open));
+}
+
+function renderGymPicker() {
+  $("gym-btn").textContent = `📍 ${gymName(state.gym)} ▾`;
+  const list = $("gym-list");
+  list.innerHTML = "";
+  GYMS.forEach((gym) => {
+    const li = document.createElement("li");
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", String(gym.id === state.gym));
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "filter-option" + (gym.id === state.gym ? " selected" : "");
+    const name = document.createElement("span");
+    name.textContent = gym.name;
+    const check = document.createElement("span");
+    check.className = "filter-check";
+    check.textContent = gym.id === state.gym ? "✓" : "";
+    row.append(name, check);
+    row.addEventListener("click", () => setGym(gym.id));
+    li.appendChild(row);
+    list.appendChild(li);
+  });
+}
+
+// While today's workout is not finished its open draft follows the selector.
+function syncOpenDraftGym() {
+  const today = todayStr();
+  let changed = false;
+  Object.keys(drafts).forEach((key) => {
+    const parsed = parseDraftKey(key);
+    const dayDraft = drafts[key];
+    if (!parsed || parsed.date !== today || !dayDraft || typeof dayDraft !== "object") return;
+    if (finishedSession(parsed.date, parsed.dayId)) return;
+    if (dayDraft.__gym !== state.gym) {
+      dayDraft.__gym = state.gym;
+      changed = true;
+    }
+  });
+  if (changed) saveDrafts();
+}
+
+function setGym(gymId) {
+  setGymPickerOpen(false);
+  if (!isGymId(gymId) || gymId === state.gym) return;
+  state.gym = gymId;
+  try { localStorage.setItem(GYM_KEY, gymId); } catch { /* preference only */ }
+  syncOpenDraftGym();
+  renderTreino();
+  renderExercises();
+  renderHist();
+}
+
 function renderTreino() {
+  renderGymPicker();
   selectDefaults();
   const today = todayStr();
   state.lastTreinoRenderDate = today;
@@ -710,13 +949,22 @@ function renderWorkout(cycle = null) {
     cycleStartDate: progress.currentCycleStart,
     excludedIds,
     excludedLogKeys,
+    dayEntryIds: new Set(entries.map((entry) => entry.exerciseId)), // pulley swap: a twin already in the day is not offered
   };
 
   const warmupIds = warmupEntryIds(entries, state.exercisesById);
+  const ssInfos = supersetInfo(entries);
   let done = 0;
-  resolvedEntries.forEach(({ entry, resolved }) => {
+  resolvedEntries.forEach(({ entry, resolved }, index) => {
     if (draftAllDone(draftSetsFor(today, day.id, entry.exerciseId))) done++;
-    listEl.appendChild(buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds));
+    const ss = ssInfos[index];
+    if (ss?.first) {
+      const head = document.createElement("div");
+      head.className = "ss-head";
+      head.textContent = `${ss.kind} ${ss.letter}`;
+      listEl.appendChild(head);
+    }
+    listEl.appendChild(buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds, ss));
   });
   $("day-progress").textContent =
     entries.length > 0 ? `${done}/${entries.length} feitos hoje` : "";
@@ -803,11 +1051,13 @@ function makeDraggableList(list) {
     const today = todayStr();
     const dayDraft = dayDraftFor(today, day.id);
     const currentEntries = effectiveDayEntries(day, dayDraft);
-    const byExercise = new Map(currentEntries.map((entry) => [entry.exerciseId, entry]));
-    const entries = [...list.querySelectorAll(".workout-card")]
-      .map((item) => byExercise.get(item.dataset.exerciseId))
-      .filter(Boolean);
-    if (entries.some((entry, index) => entry !== currentEntries[index])) {
+    const newOrder = [...list.querySelectorAll(".workout-card")].map((item) => item.dataset.exerciseId);
+    const fromIdx = currentEntries.findIndex((entry) => entry.exerciseId === card.dataset.exerciseId);
+    const toIdx = newOrder.indexOf(card.dataset.exerciseId);
+    // moveEntry clears the superset links around the moved card (and keeps
+    // every other entry field: technique, techNote, warmup)
+    const entries = fromIdx >= 0 && toIdx >= 0 ? moveEntry(currentEntries, fromIdx, toIdx) : currentEntries;
+    if (entries.some((entry, index) => entry.exerciseId !== currentEntries[index].exerciseId)) {
       if (Array.isArray(dayDraft?.__entries)) {
         setDraftEntries(today, day.id, entries);
         renderTreino();
@@ -855,7 +1105,7 @@ function makeDraggableList(list) {
 // The card renders from the local draft, never from saved logs: "done"
 // (peach fill) needs every set checked, the in-progress accent edge needs
 // at least one; a merely opened card looks idle.
-function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds) {
+function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds, ssInfo = null) {
   const today = todayStr();
   const ex = resolved.exercise;
   const sets = draftSetsFor(today, day.id, entry.exerciseId);
@@ -869,7 +1119,8 @@ function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds) {
   const isCollapsed = started && collapsedCards.has(collapsedKey);
 
   const card = document.createElement("div");
-  card.className = "workout-card" + (isDone ? " done" : inProgress ? " in-progress" : "") + (isCollapsed ? " collapsed" : "");
+  card.className = "workout-card" + (isDone ? " done" : inProgress ? " in-progress" : "") + (isCollapsed ? " collapsed" : "") +
+    (ssInfo ? ` ss${ssInfo.first ? " ss-first" : ""}${ssInfo.last ? " ss-last" : ""}` : "");
   card.dataset.exerciseId = entry.exerciseId;
   card.setAttribute("aria-expanded", String(!isCollapsed));
 
@@ -881,10 +1132,19 @@ function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds) {
 
   const nameLine = document.createElement("div");
   nameLine.className = "wc-nameline";
+  if (ssInfo) {
+    const tag = document.createElement("span");
+    tag.className = "ss-tag";
+    tag.textContent = ssInfo.tag;
+    nameLine.appendChild(tag);
+  }
   const name = document.createElement("span");
   name.className = "wc-name";
   name.textContent = ex?.name || "(exercício removido)";
   nameLine.appendChild(name);
+  const cardPulley = pulleyBadge(ex);
+  if (cardPulley) nameLine.appendChild(cardPulley);
+  if (ex?.helpFlag === true) nameLine.appendChild(helpFlagIcon());
   const target = targetLabel(entry);
   if (target) {
     const t = document.createElement("span");
@@ -907,10 +1167,48 @@ function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds) {
   ref.className = "wc-ref";
   const refText = document.createElement("span");
   refText.className = "wc-ref-text";
-  const refWeight = refWeightLabel(ex?.refWeight);
+  const refWeight = refWeightLabel(exerciseRefWeight(ex, state.gym));
   refText.textContent = refWeight ? `Ref: ${refWeight}` : "";
-  if (!refWeight) refText.innerHTML = "&nbsp;";
+  if (!refWeight) {
+    if (state.gym === DEFAULT_GYM || !ex) {
+      refText.innerHTML = "&nbsp;";
+    } else {
+      // another gym without its own ref: dash + muted Campo Belo value
+      refText.textContent = "Ref: —";
+      const cbRef = refWeightLabel(exerciseRefWeight(ex, DEFAULT_GYM));
+      if (cbRef) {
+        const hint = document.createElement("span");
+        hint.className = "wc-ref-hint";
+        hint.textContent = `CB: ${cbRef}`;
+        refText.append(" ", hint);
+      }
+    }
+  }
   ref.appendChild(refText);
+  // technique pill and the pulley quick swap live on this line (no extra row)
+  const techText = techniqueLabel(entry.technique);
+  if (techText) {
+    const pill = document.createElement("span");
+    pill.className = "wc-tech";
+    pill.textContent = techText;
+    ref.appendChild(pill);
+  }
+  // v8.0: quick swap to the other-pulley twin, only while NO set (warm-up
+  // included) is checked: a swap discards the card's draft.
+  const quickSwap = !sets?.some(draftSetDone)
+    ? pulleyQuickSwap(resolved, state.exercisesById, suggestionContext.dayEntryIds)
+    : null;
+  if (quickSwap) {
+    const swapBtn = document.createElement("button");
+    swapBtn.type = "button";
+    swapBtn.className = "wc-pulley-swap";
+    swapBtn.textContent = quickSwap.pulley ? `⇄ Polia ${quickSwap.pulley}` : `⇄ ${quickSwap.twin.name}`;
+    swapBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      applyPulleySwapToday(day, entry.exerciseId, quickSwap);
+    });
+    ref.appendChild(swapBtn);
+  }
   if (started) {
     const status = document.createElement("span");
     status.className = "wc-status";
@@ -922,8 +1220,11 @@ function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds) {
   // always rendered (possibly empty) so every card has the same height
   const note = document.createElement("span");
   note.className = "wc-note";
-  note.textContent = ex?.note ? ex.note.replace(/\n/g, " · ") : "";
-  if (!ex?.note) note.innerHTML = "&nbsp;";
+  const cardNote = [entry.techNote, exerciseNote(ex, state.gym)]
+    .filter((part) => typeof part === "string" && part.trim())
+    .join(" · ");
+  note.textContent = cardNote ? cardNote.replace(/\n/g, " · ") : "";
+  if (!cardNote) note.innerHTML = "&nbsp;";
   main.appendChild(note);
 
   top.append(main);
@@ -994,10 +1295,10 @@ function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds) {
       if (savedLog && Array.isArray(savedLog.sets) && savedLog.sets.length > 0) {
         seed = draftFromLog(savedLog);
       } else {
-        const refNum = parseRefWeight(ex?.refWeight);
+        const refNum = parseRefWeight(exerciseRefWeight(ex, state.gym));
         seed = prefillSets(entry, refNum);
         // one light warm-up set first, for the day's 1 to 2 warm-up exercises
-        if (warmupIds?.has(entry.exerciseId)) seed.unshift(warmupSet(refNum, entryReps(entry)));
+        if (warmupIds?.has(entry.exerciseId) && ex?.assisted !== true) seed.unshift(warmupSet(refNum, entryReps(entry)));
       }
       setDraftSets(today, day.id, entry.exerciseId, seed);
       renderTreino();
@@ -1011,14 +1312,41 @@ function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds) {
     saveCollapsedCards();
   });
 
-  if (started) card.appendChild(buildSetsEditor(entry, day, sets));
+  if (started) {
+    card.appendChild(buildSetsEditor(entry, day, sets, ex?.assisted === true, {
+      pulley: normalizePulley(ex?.pulley),
+      refNum: parseRefWeight(exerciseRefWeight(ex, state.gym)),
+      ssInfo,
+    }));
+  }
   return card;
+}
+
+// v8.0: card quick swap between pulley twins. Reuses the "substituir hoje"
+// draft mechanism: a twin becomes the day's substitute of the entry, and going
+// back to the entry's own exercise clears the substitution. The card has no
+// checked set here (the button is hidden otherwise), so only the idle draft of
+// the card is dropped; it is re-seeded from the twin's own ref when tapped.
+function applyPulleySwapToday(day, originalExerciseId, quickSwap) {
+  const today = todayStr();
+  discardDraftSets(today, day.id, originalExerciseId);
+  setDraftSubstitution(today, day.id, originalExerciseId, quickSwap.revert ? null : quickSwap.targetId);
+  collapsedCards.delete(`${day.id}|${originalExerciseId}`);
+  saveCollapsedCards();
+  renderTreino();
+  toast(`Trocado por ${quickSwap.twin.name}`);
 }
 
 // ---------- quick-detail sheet (tap on a workout card) ----------
 // Edits the things you touch mid-workout: this day's target (sets x reps),
 // the reference weight and the machine-adjustment note. Name and muscles
 // are edited in the Exercícios tab.
+
+function setTitleWithPulley(titleEl, text, ex) {
+  titleEl.textContent = text;
+  const badge = pulleyBadge(ex);
+  if (badge) titleEl.appendChild(badge);
+}
 
 function openDetailSheet(exerciseId) {
   const day = currentDay();
@@ -1031,12 +1359,17 @@ function openDetailSheet(exerciseId) {
   if (!ex) return;
   state.detailExerciseId = exerciseId;
   state.detailEffectiveExerciseId = resolved.exerciseId;
-  $("sheet-detail-title").textContent = ex.name;
+  setTitleWithPulley($("sheet-detail-title"), ex.name, ex);
   $("detail-muscles").textContent = muscleSummary(ex);
   $("det-sets").value = clampTargetSets(entry.targetSets || 3);
   $("det-reps").value = entryReps(entry);
-  $("det-refweight").value = ex.refWeight || "";
-  $("det-note").value = ex.note || "";
+  $("det-refweight").value = refWeightFieldValue(ex);
+  $("det-note").value = exerciseNote(ex, state.gym);
+  applyGymFieldLabels("det", ex);
+  $("det-pulley").value = normalizePulley(ex.pulley) || "";
+  $("det-helpflag").checked = ex.helpFlag === true;
+  $("det-assisted").checked = ex.assisted === true;
+  syncAssistedMinus("det-assisted", "det-refweight-minus");
   $("detail-history-sub").textContent = historySummary(resolved.exerciseId);
   renderDetailSubstitute(entry, resolved);
   openSheet("sheet-detail");
@@ -1059,7 +1392,8 @@ function renderDetailSubstitute(entry, resolved) {
   }
 
   undo.hidden = true;
-  const similar = [...new Set(resolved.originalExercise?.similarIds || [])]
+  const twinId = resolved.originalExercise?.pulleyTwinId || null;
+  const similar = [...new Set([...(resolved.originalExercise?.similarIds || []), ...(twinId ? [twinId] : [])])]
     .map((id) => state.exercisesById.get(id))
     .filter((exercise) => exercise && exercise.id !== entry.exerciseId);
   if (similar.length === 0) {
@@ -1073,7 +1407,10 @@ function renderDetailSubstitute(entry, resolved) {
   placeholder.value = "";
   placeholder.textContent = "Escolha um exercício…";
   select.appendChild(placeholder);
-  sortExercises(similar).forEach((exercise) => {
+  // the other-pulley twin goes first
+  const sortedSimilar = sortExercises(similar);
+  sortedSimilar.sort((a, b) => (b.id === twinId) - (a.id === twinId));
+  sortedSimilar.forEach((exercise) => {
     const option = document.createElement("option");
     option.value = exercise.id;
     option.textContent = exercise.name;
@@ -1146,7 +1483,7 @@ function submitDetailForm(e) {
   const keepWarmup = (en) => (typeof en.warmup === "boolean" ? { warmup: en.warmup } : {});
   const entries = (day.entries || []).map((en) =>
     en.exerciseId === entry.exerciseId
-      ? { exerciseId: entry.exerciseId, targetSets, reps, ...keepWarmup(en) }
+      ? { exerciseId: entry.exerciseId, targetSets, reps, ...keepWarmup(en), ...entryTechFields(en) }
       : en
   );
   db.updateDay(day.id, { name: day.name, entries }).catch(() => toast("Erro ao salvar."));
@@ -1154,7 +1491,7 @@ function submitDetailForm(e) {
       dayDraft.__entries.some((en) => en.exerciseId === entry.exerciseId)) {
     const draftEntries = dayDraft.__entries.map((en) =>
       en.exerciseId === entry.exerciseId
-        ? { exerciseId: entry.exerciseId, targetSets, reps, ...keepWarmup(en) }
+        ? { exerciseId: entry.exerciseId, targetSets, reps, ...keepWarmup(en), ...entryTechFields(en) }
         : en
     );
     setDraftEntries(today, day.id, draftEntries);
@@ -1165,9 +1502,17 @@ function submitDetailForm(e) {
     primaryMuscleId: ex.primaryMuscleId,
     secondaryMuscleIds: ex.secondaryMuscleIds || [],
     similarIds: ex.similarIds || [],
-    refWeight: numericRefWeight("det-refweight"),
-    note: $("det-note").value.trim(),
+    ...buildGymRefData(
+      ex,
+      numericRefWeight("det-refweight", $("det-assisted").checked),
+      $("det-note").value.trim(),
+      $("det-assisted").checked
+    ),
+    helpFlag: $("det-helpflag").checked,
+    assisted: $("det-assisted").checked,
+    pulley: $("det-pulley").value || null,
   }).catch(() => toast("Erro ao salvar."));
+  offerAssistedConversion(ex, $("det-assisted").checked);
 
   closeSheets();
 }
@@ -1190,6 +1535,15 @@ function historySummary(exerciseId) {
   const n = state.logs.filter((log) => log.exerciseId === exerciseId).length;
   if (n === 0) return "Nenhum registro ainda";
   return n === 1 ? "1 sessão registrada" : `${n} sessões registradas`;
+}
+
+// Small muted "· Moema" after a session title; nothing for Campo Belo.
+function appendGymTag(el, gymId) {
+  if (!gymId || gymId === DEFAULT_GYM) return;
+  const tag = document.createElement("span");
+  tag.className = "gym-tag";
+  tag.textContent = ` · ${gymName(gymId)}`;
+  el.appendChild(tag);
 }
 
 function openExerciseLog(exerciseId) {
@@ -1226,6 +1580,7 @@ function renderExerciseLog() {
     head.className = "group-head session-head";
     const line1 = document.createElement("span");
     line1.textContent = [fmtDateFull(session.date), session.dayName].filter(Boolean).join(" · ");
+    appendGymTag(line1, session.gym);
     head.appendChild(line1);
     if (session.programName) {
       const line2 = document.createElement("span");
@@ -1267,6 +1622,12 @@ function renderExerciseLog() {
         weight.className = "exlog-set-weight";
         weight.textContent = set.weight;
         val.appendChild(weight);
+      }
+      if (set.extra) {
+        const extra = document.createElement("span");
+        extra.className = "exlog-set-extra";
+        extra.textContent = set.extra;
+        val.appendChild(extra);
       }
       if (!set.done) {
         const flag = document.createElement("span");
@@ -1382,12 +1743,14 @@ function reviewAndFinishWorkout(target) {
   if (!target || !target.day) target = currentFinishTarget();
   if (!target) return;
   const today = target.date;
+  const gym = target.gym || DEFAULT_GYM;
+  const gymLogs = logsForGym(state.logs, gym);
   const suspicious = [];
 
   buildFinishPlans(target).forEach(({ resolved, recorded }) => {
     if (recorded.length === 0 || resolved.missingSubstitute) return;
     const ex = resolved.exercise;
-    const reference = referenceWeightFor(state.logs, resolved.exerciseId, today, ex?.refWeight);
+    const reference = referenceWeightFor(gymLogs, resolved.exerciseId, today, exerciseRefWeight(ex, gym));
     flagSuspiciousSets(workingSets(recorded), reference).forEach(({ index, weight }) => {
       suspicious.push({
         name: ex?.name || resolved.exerciseId,
@@ -1410,8 +1773,8 @@ function reviewAndFinishWorkout(target) {
     const li = document.createElement("li");
     li.className = "row-line";
     li.textContent =
-      `${item.name} · Série ${item.series} · ${String(item.weight)}kg ` +
-      `(ref: ${String(item.reference)}kg)`;
+      `${item.name} · Série ${item.series} · ${fmtWeightNum(item.weight)}kg ` +
+      `(ref: ${fmtWeightNum(item.reference)}kg)`;
     list.appendChild(li);
   });
   openSheet("sheet-finish-check");
@@ -1422,6 +1785,7 @@ function confirmFinishWorkout(target) {
   if (!target) return;
   const { day, program, recovery: isRecovery } = target;
   const today = target.date;
+  const gym = target.gym || DEFAULT_GYM;
   const plans = buildFinishPlans(target);
   const protectedExerciseIds = new Set(
     plans
@@ -1469,6 +1833,7 @@ function confirmFinishWorkout(target) {
       exerciseName: ex?.name || resolved.exerciseId,
       dayName: day.name,
       programName: program?.name || "",
+      gym,
       sets: recorded,
     }).catch(() => toast("Erro ao salvar exercícios do treino."));
   });
@@ -1483,10 +1848,11 @@ function confirmFinishWorkout(target) {
       .map(({ resolved, recorded }) => ({
         exerciseId: resolved.exerciseId,
         name: resolved.exercise.name || resolved.exerciseId,
-        refWeight: resolved.exercise.refWeight,
+        refWeight: exerciseRefWeight(resolved.exercise, gym),
+        assisted: resolved.exercise.assisted === true,
         sets: recorded,
       }))
-  );
+  ).map((proposal) => ({ ...proposal, gym }));
   const pendingSessionId = sessionId(today, day.id);
   pendingFinishToastId = pendingSessionId;
   pendingFinishSkippedCount = missingSubstitutes;
@@ -1497,6 +1863,7 @@ function confirmFinishWorkout(target) {
     dayId: day.id,
     dayName: day.name,
     programName: program?.name || "",
+    gym,
   }).catch(() => {
     if (pendingFinishToastId === pendingSessionId) {
       pendingFinishToastId = null;
@@ -1529,9 +1896,10 @@ function confirmFinishWorkout(target) {
 }
 
 function progressionLabel(row) {
+  const where = row.gym && row.gym !== DEFAULT_GYM ? ` (${gymName(row.gym)})` : "";
   return row.from === null
-    ? `${row.name} · sem ref → ${row.to}kg`
-    : `${row.name} · ${row.from} → ${row.to}kg (+${row.delta}kg)`;
+    ? `${row.name}${where} · sem ref → ${fmtWeightNum(row.to)}kg`
+    : `${row.name}${where} · ${fmtWeightNum(row.from)} → ${fmtWeightNum(row.to)}kg (+${row.delta}kg)`;
 }
 
 function openProgressionSheet(proposals) {
@@ -1571,14 +1939,18 @@ function applyProgression() {
     const ex = state.exercisesById.get(row.exerciseId);
     if (!ex) return;
     updated++;
-    db.updateExercise(ex.id, {
+    const base = {
       name: ex.name,
       primaryMuscleId: ex.primaryMuscleId,
       secondaryMuscleIds: ex.secondaryMuscleIds || [],
       similarIds: ex.similarIds || [],
-      refWeight: String(row.to),
-      note: ex.note || "",
-    }).catch(() => toast("Erro ao atualizar peso de referência."));
+    };
+    // Campo Belo keeps refWeight; any other gym writes only its own key.
+    const gym = row.gym || DEFAULT_GYM;
+    const fields = gym === DEFAULT_GYM
+      ? { ...base, refWeight: String(row.to), note: ex.note || "" }
+      : { ...base, gymRefWeights: { [gym]: String(row.to) } };
+    db.updateExercise(ex.id, fields).catch(() => toast("Erro ao atualizar peso de referência."));
   });
   closeSheets();
   if (updated > 0) toast("Referência atualizada.");
@@ -1594,10 +1966,15 @@ function unfinishWorkout() {
 
 // The sets editor lives inside a started card and mutates the local draft in
 // place; nothing is written to Firestore until "Finalizar treino".
-function buildSetsEditor(entry, day, sets) {
+function buildSetsEditor(entry, day, sets, assisted = false, extra = {}) {
   const wrap = document.createElement("div");
   wrap.className = "sets-editor";
   const collapsedKey = `${day.id}|${entry.exerciseId}`;
+  const ssInfo = extra.ssInfo || null;
+  const dropCtx = { assisted, pulley: extra.pulley || null, refNum: extra.refNum ?? null };
+
+  // technique (drop set / rest-pause): carrying sets get their sub-rows
+  if (syncTechniqueSets(entry.technique, sets, dropCtx)) saveDrafts();
 
   const syncCollapsedState = () => {
     if (draftAllDone(sets)) collapsedCards.add(collapsedKey);
@@ -1633,7 +2010,11 @@ function buildSetsEditor(entry, day, sets) {
     done.setAttribute("aria-label", set.done ? `Desmarcar ${setName}` : `Concluir ${setName}`);
     done.addEventListener("click", () => {
       sets[idx].done = !sets[idx].done;
-      if (sets[idx].done) startTimer(isWarm ? WARMUP_REST_SECS : DEFAULT_REST_SECS);
+      if (sets[idx].done) {
+        // superset: rest only after the LAST exercise of the group
+        if (ssInfo && !ssInfo.last) clearFinishedTimer();
+        else startTimer(isWarm ? WARMUP_REST_SECS : DEFAULT_REST_SECS);
+      }
       syncCollapsedState();
       save();
     });
@@ -1661,16 +2042,24 @@ function buildSetsEditor(entry, day, sets) {
     weight.inputMode = "decimal";
     weight.autocomplete = "off";
     weight.placeholder = "kg";
-    weight.value = set.weight ?? "";
+    weight.value = set.weight == null || set.weight === "" ? "" : assisted ? Math.abs(set.weight) : set.weight;
     weight.addEventListener("input", () => {
       const normalized = normalizeDecimalInput(weight.value);
       if (normalized !== weight.value) weight.value = normalized;
     });
     weight.addEventListener("change", () => {
       const value = parseDecimal(weight.value);
-      sets[idx].weight = value === null ? null : Math.max(0, value);
+      // assisted: the field is a magnitude, stored negative (0 stays 0)
+      sets[idx].weight = value === null ? null : assisted ? (value > 0 ? -value : 0) : Math.max(0, value);
+      refreshAutoDrops(sets[idx], dropCtx);
       save();
     });
+    if (assisted) {
+      const minus = document.createElement("span");
+      minus.className = "set-minus";
+      minus.textContent = "\u2212";
+      wLab.append(minus);
+    }
     wLab.append(weight, document.createTextNode("kg"));
 
     const rm = document.createElement("button");
@@ -1687,6 +2076,12 @@ function buildSetsEditor(entry, day, sets) {
 
     row.append(done, n, repsLab, wLab, rm);
     wrap.appendChild(row);
+
+    if (!isWarm && set.technique && Array.isArray(set.drops)) {
+      set.drops.forEach((drop, di) => {
+        wrap.appendChild(buildDropRow(set, drop, di, assisted, dropCtx, save));
+      });
+    }
   });
 
   const add = document.createElement("button");
@@ -1707,6 +2102,81 @@ function buildSetsEditor(entry, day, sets) {
   return wrap;
 }
 
+// One sub-row of a technique set: a drop (reps + weight) or a rest-pause
+// mini-set (reps only, same weight). No check of its own: the parent set's
+// check covers it.
+function buildDropRow(set, drop, di, assisted, dropCtx, save) {
+  const isDrop = set.technique === "dropset";
+  const row = document.createElement("div");
+  row.className = "set-row sub-row";
+
+  const spacer = document.createElement("span");
+  spacer.className = "set-sub-spacer";
+
+  const n = document.createElement("span");
+  n.className = "set-n";
+  n.textContent = isDrop ? `↓ ${di + 1}` : `rp ${di + 1}`;
+
+  const repsLab = document.createElement("label");
+  repsLab.className = "set-reps";
+  const reps = document.createElement("input");
+  reps.type = "number";
+  reps.min = "0";
+  reps.step = "1";
+  reps.inputMode = "numeric";
+  reps.placeholder = "reps";
+  reps.value = drop.reps ?? "";
+  reps.setAttribute("aria-label", isDrop ? `Reps da redução ${di + 1}` : `Reps do mini-set ${di + 1}`);
+  reps.addEventListener("change", () => {
+    const v = Math.floor(Number(reps.value));
+    drop.reps = reps.value === "" || !Number.isFinite(v) ? null : Math.max(0, v);
+    save();
+  });
+  repsLab.append(reps, document.createTextNode("reps"));
+  row.append(spacer, n, repsLab);
+
+  if (isDrop) {
+    const wLab = document.createElement("label");
+    wLab.className = "set-weight";
+    const weight = document.createElement("input");
+    weight.type = "text";
+    weight.inputMode = "decimal";
+    weight.autocomplete = "off";
+    weight.placeholder = "kg";
+    weight.value = drop.weight == null || drop.weight === "" ? "" : assisted ? Math.abs(drop.weight) : drop.weight;
+    weight.setAttribute("aria-label", `Peso da redução ${di + 1}`);
+    weight.addEventListener("input", () => {
+      const normalized = normalizeDecimalInput(weight.value);
+      if (normalized !== weight.value) weight.value = normalized;
+    });
+    weight.addEventListener("change", () => {
+      const value = parseDecimal(weight.value);
+      drop.weight = value === null ? null : assisted ? (value > 0 ? -value : 0) : Math.max(0, value);
+      delete drop.auto; // typed by hand: stops following the set weight
+      refreshAutoDrops(set, dropCtx);
+      save();
+    });
+    if (assisted) {
+      const minus = document.createElement("span");
+      minus.className = "set-minus";
+      minus.textContent = "\u2212";
+      wLab.append(minus);
+    }
+    wLab.append(weight, document.createTextNode("kg"));
+    row.appendChild(wLab);
+  } else {
+    const same = document.createElement("span");
+    same.className = "set-sub-note";
+    same.textContent = set.weight == null ? "mesmo peso" : `@ ${fmtWeightNum(set.weight)}kg`;
+    row.appendChild(same);
+  }
+
+  const tail = document.createElement("span");
+  tail.className = "set-sub-tail";
+  row.appendChild(tail);
+  return row;
+}
+
 // ---------- day sheet (new / edit) ----------
 
 function openDaySheet(dayId, { scope = "permanent" } = {}) {
@@ -1725,6 +2195,7 @@ function openDaySheet(dayId, { scope = "permanent" } = {}) {
       ? effectiveDayEntries(day, dayDraftFor(todayStr(), day.id))
       : day?.entries || []
   ).map((entry) => ({ ...entry }));
+  techOpenIds = new Set();
   if (!todayOnly) {
     // show the resolved state (explicit field or default rule) in the toggles
     const resolvedWarmups = warmupEntryIds(state.draftEntries, state.exercisesById);
@@ -1739,7 +2210,101 @@ function openDaySheet(dayId, { scope = "permanent" } = {}) {
   openSheet("sheet-day");
 }
 
+// Day editor: exercise ids whose "Técnica" row is expanded (editor-local).
+let techOpenIds = new Set();
+
+// The "Técnica" controls of one entry (expandable row under it): technique
+// select, count, "em", Bi/Tri-set toggle and the free note. Edits the draft
+// entry in place; selects re-render the list, the note input does not.
+function buildEntryTechRow(entry, idx) {
+  const box = document.createElement("div");
+  box.className = "entry-tech-row";
+  const technique = normalizeTechnique(entry.technique);
+
+  const mkSelect = (options, value, label, onChange) => {
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", label);
+    options.forEach(([val, text]) => {
+      const option = document.createElement("option");
+      option.value = val;
+      option.textContent = text;
+      select.appendChild(option);
+    });
+    select.value = value;
+    select.addEventListener("change", () => onChange(select.value));
+    return select;
+  };
+
+  const line = document.createElement("div");
+  line.className = "entry-tech-line";
+  line.appendChild(mkSelect(
+    [["", "Nenhuma"], ["dropset", "Drop set"], ["restpause", "Rest-pause"]],
+    technique?.type || "",
+    "Técnica",
+    (value) => {
+      if (!value) delete entry.technique;
+      else entry.technique = { type: value, count: technique?.count || 2, on: technique?.on || "last" };
+      renderDayEntries();
+    }
+  ));
+  if (technique) {
+    line.appendChild(mkSelect(
+      [["1", "×1"], ["2", "×2"], ["3", "×3"]],
+      String(technique.count),
+      technique.type === "dropset" ? "Número de reduções" : "Número de mini-sets",
+      (value) => {
+        entry.technique = { ...technique, count: Number(value) };
+        renderDayEntries();
+      }
+    ));
+    line.appendChild(mkSelect(
+      [["last", "última série"], ["all", "todas"]],
+      technique.on,
+      "Em quais séries",
+      (value) => {
+        entry.technique = { ...technique, on: value };
+        renderDayEntries();
+      }
+    ));
+  }
+  box.appendChild(line);
+
+  const ss = document.createElement("button");
+  ss.type = "button";
+  ss.className = "entry-ss" + (entry.supersetWithNext === true ? " on" : "");
+  ss.textContent = "Bi/Tri-set com o próximo";
+  ss.setAttribute("aria-pressed", String(entry.supersetWithNext === true));
+  const canLink = entry.supersetWithNext === true || canLinkSuperset(state.draftEntries, idx);
+  ss.disabled = !canLink;
+  if (!canLink) {
+    ss.title = idx >= state.draftEntries.length - 1 ? "Último exercício do dia" : "Máximo de 3 exercícios por grupo";
+  }
+  ss.addEventListener("click", () => {
+    if (entry.supersetWithNext === true) delete entry.supersetWithNext;
+    else entry.supersetWithNext = true;
+    renderDayEntries();
+  });
+  box.appendChild(ss);
+
+  const note = document.createElement("input");
+  note.type = "text";
+  note.className = "entry-tech-note";
+  note.placeholder = "Obs. técnica (ex.: cadência 3-0-1)";
+  note.maxLength = TECH_NOTE_MAX;
+  note.value = entry.techNote || "";
+  note.setAttribute("aria-label", "Observação da técnica");
+  note.addEventListener("input", () => {
+    const text = note.value.trim().slice(0, TECH_NOTE_MAX);
+    if (text) entry.techNote = text;
+    else delete entry.techNote;
+  });
+  box.appendChild(note);
+  return box;
+}
+
 function renderDayEntries() {
+  // a link on the last entry (or beyond 3 in a row) never survives an edit
+  state.draftEntries = sanitizeSupersets(state.draftEntries);
   const ul = $("day-entries");
   ul.innerHTML = "";
   state.draftEntries.forEach((entry, idx) => {
@@ -1787,8 +2352,7 @@ function renderDayEntries() {
     up.textContent = "▲";
     up.disabled = idx === 0;
     up.addEventListener("click", () => {
-      [state.draftEntries[idx - 1], state.draftEntries[idx]] =
-        [state.draftEntries[idx], state.draftEntries[idx - 1]];
+      state.draftEntries = moveEntry(state.draftEntries, idx, idx - 1);
       renderDayEntries();
     });
 
@@ -1798,8 +2362,7 @@ function renderDayEntries() {
     down.textContent = "▼";
     down.disabled = idx === state.draftEntries.length - 1;
     down.addEventListener("click", () => {
-      [state.draftEntries[idx], state.draftEntries[idx + 1]] =
-        [state.draftEntries[idx + 1], state.draftEntries[idx]];
+      state.draftEntries = moveEntry(state.draftEntries, idx, idx + 1);
       renderDayEntries();
     });
 
@@ -1809,7 +2372,8 @@ function renderDayEntries() {
     rm.textContent = "✕";
     rm.setAttribute("aria-label", "Remover do dia");
     rm.addEventListener("click", () => {
-      state.draftEntries.splice(idx, 1);
+      state.draftEntries = removeEntryAt(state.draftEntries, idx);
+      techOpenIds.delete(entry.exerciseId);
       renderDayEntries();
     });
 
@@ -1825,8 +2389,35 @@ function renderDayEntries() {
       aq.setAttribute("aria-pressed", String(isOn));
       aq.setAttribute("aria-label", `Série de aquecimento em ${name.textContent}`);
       aq.addEventListener("click", () => toggleEntryWarmup(entry.exerciseId));
+      if (state.exercisesById.get(entry.exerciseId)?.assisted === true) {
+        // assisted exercises never get a warm-up set
+        aq.disabled = true;
+        aq.style.visibility = "hidden";
+      }
       li.append(name, sets, x1, reps, aq, up, down, rm);
     }
+
+    // "Técnica" row: a one-line summary that expands the controls
+    const hasTech = !!normalizeTechnique(entry.technique) || entry.supersetWithNext === true || !!entry.techNote;
+    const open = techOpenIds.has(entry.exerciseId);
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "entry-tech-toggle" + (hasTech ? " on" : "");
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = hasTech
+      ? [
+          techniqueLabel(entry.technique),
+          entry.supersetWithNext === true ? "bi/tri-set" : "",
+          entry.techNote || "",
+        ].filter(Boolean).join(" · ")
+      : "＋ técnica";
+    toggle.addEventListener("click", () => {
+      if (open) techOpenIds.delete(entry.exerciseId);
+      else techOpenIds.add(entry.exerciseId);
+      renderDayEntries();
+    });
+    li.appendChild(toggle);
+    if (open) li.appendChild(buildEntryTechRow(entry, idx));
     ul.appendChild(li);
   });
 }
@@ -1885,14 +2476,15 @@ function submitDayForm(e) {
   // Permanent save writes an explicit warmup true/false on EVERY entry; the
   // today-only override just carries whatever flag the entry already had.
   const resolvedWarmups = warmupEntryIds(state.draftEntries, state.exercisesById);
-  const entries = state.draftEntries.map((en) => ({
+  const entries = sanitizeSupersets(state.draftEntries.map((en) => ({
     exerciseId: en.exerciseId,
     targetSets: clampTargetSets(en.targetSets),
     reps: entryReps(en),
     ...(state.dayEditScope === "today"
       ? (typeof en.warmup === "boolean" ? { warmup: en.warmup } : {})
       : { warmup: resolvedWarmups.has(en.exerciseId) }),
-  }));
+    ...entryTechFields(en),
+  })));
   if (state.dayEditScope === "today") {
     const day = state.days.find((item) => item.id === state.editingDayId);
     if (!day) return;
@@ -1974,10 +2566,33 @@ function renderProgramsList() {
 
 // ---------- exercícios tab ----------
 
+// Pseudo-filter id for the "Com bandeira" option of the muscle popover.
+const FLAG_FILTER = "__flag";
+
+function helpFlagIcon() {
+  const icon = document.createElement("span");
+  icon.className = "help-flag";
+  icon.textContent = "🚩";
+  icon.setAttribute("role", "img");
+  icon.setAttribute("aria-label", "Pedir ajuda ao professor");
+  return icon;
+}
+
+// Small "macro"/"micro" pill (v8.0); null for an exercise without a pulley type.
+function pulleyBadge(ex) {
+  const pulley = normalizePulley(ex?.pulley);
+  if (!pulley) return null;
+  const badge = document.createElement("span");
+  badge.className = "pulley-badge";
+  badge.textContent = pulley;
+  return badge;
+}
+
 function exerciseMatches(ex) {
   const q = normalize(state.search);
   if (q && !(ex.nameLower || normalize(ex.name)).includes(q)) return false;
   if (!state.muscleFilter) return true;
+  if (state.muscleFilter === FLAG_FILTER) return ex.helpFlag === true;
   const ids = [ex.primaryMuscleId, ...(ex.secondaryMuscleIds || [])];
   return ids.includes(state.muscleFilter);
 }
@@ -1990,17 +2605,26 @@ function setMuscleFilterOpen(open) {
 // Pill button + popover list (single selection). Rebuilt on every muscle
 // snapshot and after each pick; the open state lives in the DOM only.
 function renderMuscleFilter() {
-  if (state.muscleFilter && !state.muscles.some((m) => m.id === state.muscleFilter)) {
+  if (
+    state.muscleFilter &&
+    state.muscleFilter !== FLAG_FILTER &&
+    !state.muscles.some((m) => m.id === state.muscleFilter)
+  ) {
     state.muscleFilter = null; // the selected group no longer exists
   }
-  const selected = state.muscles.find((m) => m.id === state.muscleFilter);
+  const options = [
+    { id: null, name: "Todos" },
+    { id: FLAG_FILTER, name: "🚩 Com bandeira" },
+    ...state.muscles,
+  ];
+  const selected = options.find((m) => m.id === state.muscleFilter && m.id !== null);
   const btn = $("muscle-filter-btn");
   btn.textContent = `Músculo: ${selected ? selected.name : "Todos"} ▾`;
   btn.classList.toggle("on", Boolean(selected));
 
   const list = $("muscle-filter-list");
   list.innerHTML = "";
-  [{ id: null, name: "Todos" }, ...state.muscles].forEach((m) => {
+  options.forEach((m) => {
     const li = document.createElement("li");
     li.setAttribute("role", "option");
     li.setAttribute("aria-selected", String(m.id === state.muscleFilter));
@@ -2066,13 +2690,17 @@ function renderExercises() {
       const name = document.createElement("span");
       name.className = "item-name";
       name.textContent = ex.name;
+      const listPulley = pulleyBadge(ex);
+      if (listPulley) name.append(" ", listPulley);
+      if (ex.helpFlag === true) name.append(" ", helpFlagIcon());
       main.appendChild(name);
       const subParts = [];
       const extras = (ex.secondaryMuscleIds || []).map(muscleName).filter(Boolean);
       if (extras.length > 0) subParts.push(extras.join(", "));
-      const refWeight = refWeightLabel(ex.refWeight);
+      const refWeight = refWeightLabel(exerciseRefWeight(ex, state.gym));
       if (refWeight) subParts.push(`Ref: ${refWeight}`);
-      if (ex.note) subParts.push(ex.note.split("\n")[0]);
+      const listNote = exerciseNote(ex, state.gym);
+      if (listNote) subParts.push(listNote.split("\n")[0]);
       if (subParts.length > 0) {
         const sub = document.createElement("span");
         sub.className = "item-sub";
@@ -2292,11 +2920,43 @@ function renderExerciseSheetGrids() {
   exerciseSimilarCombobox?.render();
 }
 
+// Twin row / create button of the exercise sheet. The create button needs a
+// saved pulley type (matching the select) and no twin; with a twin there is a
+// row that opens the twin's sheet.
+function renderPulleyTwinControls() {
+  const ex = state.editingExerciseId ? state.exercisesById.get(state.editingExerciseId) : null;
+  const twin = pulleyTwinOf(ex, state.exercisesById);
+  const savedPulley = normalizePulley(ex?.pulley);
+  const create = $("btn-pulley-twin-create");
+  const open = $("btn-pulley-twin-open");
+  open.hidden = !twin;
+  if (twin) $("pulley-twin-sub").textContent = twin.name;
+  const canCreate = !!ex && !twin && !!savedPulley && $("ex-pulley").value === savedPulley;
+  create.hidden = !canCreate;
+  if (canCreate) create.textContent = `Criar versão na polia ${oppositePulley(savedPulley)}`;
+}
+
+function createPulleyTwinFromSheet() {
+  const ex = state.editingExerciseId ? state.exercisesById.get(state.editingExerciseId) : null;
+  if (!ex || pulleyTwinOf(ex, state.exercisesById)) return;
+  const twinData = buildPulleyTwinData(ex);
+  if (!twinData) return;
+  db.createPulleyTwin(ex.id, twinData).catch(() => toast("Erro ao criar a versão."));
+  closeSheets();
+  toast(`Criado: ${twinData.name}. Defina a referência dela.`);
+}
+
+function openPulleyTwinFromSheet() {
+  const ex = state.editingExerciseId ? state.exercisesById.get(state.editingExerciseId) : null;
+  const twin = pulleyTwinOf(ex, state.exercisesById);
+  if (twin) openExerciseSheet(twin.id);
+}
+
 function openExerciseSheet(exerciseId) {
   state.editingExerciseId = exerciseId || null;
   const ex = exerciseId ? state.exercisesById.get(exerciseId) : null;
 
-  $("sheet-exercise-title").textContent = ex ? "Editar exercício" : "Novo exercício";
+  setTitleWithPulley($("sheet-exercise-title"), ex ? "Editar exercício" : "Novo exercício", ex);
   $("ex-name").value = ex ? ex.name : "";
 
   state.draftPrimaryMuscleId = ex?.primaryMuscleId || null;
@@ -2308,8 +2968,14 @@ function openExerciseSheet(exerciseId) {
   $("ex-similar").value = "";
   renderExerciseSheetGrids();
 
-  $("ex-refweight").value = ex?.refWeight || "";
-  $("ex-note").value = ex?.note || "";
+  $("ex-refweight").value = refWeightFieldValue(ex);
+  $("ex-note").value = exerciseNote(ex, state.gym);
+  applyGymFieldLabels("ex", ex);
+  $("ex-pulley").value = normalizePulley(ex?.pulley) || "";
+  renderPulleyTwinControls();
+  $("ex-helpflag").checked = ex?.helpFlag === true;
+  $("ex-assisted").checked = ex?.assisted === true;
+  syncAssistedMinus("ex-assisted", "ex-refweight-minus");
   $("ex-error").hidden = true;
   $("btn-exercise-delete").hidden = !ex;
   $("btn-exercise-history").hidden = !ex;
@@ -2328,18 +2994,27 @@ function submitExerciseForm(e) {
     errEl.hidden = false;
     return;
   }
+  const previous = state.editingExerciseId ? state.exercisesById.get(state.editingExerciseId) : null;
   const data = {
     name,
     primaryMuscleId,
     secondaryMuscleIds: [...state.draftSecondary].filter((id) => id !== primaryMuscleId),
     similarIds: [...state.draftSimilarIds],
-    refWeight: numericRefWeight("ex-refweight"),
-    note: $("ex-note").value.trim(),
+    ...buildGymRefData(
+      previous,
+      numericRefWeight("ex-refweight", $("ex-assisted").checked),
+      $("ex-note").value.trim(),
+      $("ex-assisted").checked
+    ),
+    helpFlag: $("ex-helpflag").checked,
+    assisted: $("ex-assisted").checked,
+    pulley: $("ex-pulley").value || null,
   };
   const op = state.editingExerciseId
     ? db.updateExercise(state.editingExerciseId, data)
     : db.createExercise(data);
   op.catch(() => toast("Erro ao salvar exercício."));
+  offerAssistedConversion(previous, data.assisted);
   closeSheets();
 }
 
@@ -2354,17 +3029,24 @@ function deleteCurrentExercise() {
       ? `Excluir "${ex.name}"?\nUsado em ${affected.length} ${affected.length === 1 ? "dia" : "dias"} de treino; será removido deles. O histórico é mantido.`
       : `Excluir "${ex.name}"?\nO histórico é mantido.`;
   if (!confirm(msg)) return;
-  const dayPatches = affected.map((d) => ({
-    dayId: d.id,
-    entries: (d.entries || []).filter((e) => e.exerciseId !== ex.id),
-  }));
+  const dayPatches = affected.map((d) => {
+    let list = d.entries || [];
+    for (let i = list.findIndex((e) => e.exerciseId === ex.id); i >= 0; i = list.findIndex((e) => e.exerciseId === ex.id)) {
+      list = removeEntryAt(list, i);
+    }
+    return { dayId: d.id, entries: sanitizeSupersets(list) };
+  });
   const similarExerciseIds = [...new Set([
     ...(ex.similarIds || []),
     ...state.exercises
       .filter((exercise) => (exercise.similarIds || []).includes(ex.id))
       .map((exercise) => exercise.id),
   ])].filter((id) => id !== ex.id && state.exercisesById.has(id));
-  db.deleteExercise(ex.id, dayPatches, similarExerciseIds).catch(() => toast("Erro ao excluir."));
+  const twinExerciseIds = [...new Set([
+    ...(ex.pulleyTwinId ? [ex.pulleyTwinId] : []),
+    ...state.exercises.filter((exercise) => exercise.pulleyTwinId === ex.id).map((exercise) => exercise.id),
+  ])].filter((id) => id !== ex.id && state.exercisesById.has(id));
+  db.deleteExercise(ex.id, dayPatches, similarExerciseIds, twinExerciseIds).catch(() => toast("Erro ao excluir."));
   closeSheets();
 }
 
@@ -2468,12 +3150,18 @@ function openExerciseFromHistory(exerciseId) {
 function renderSeries() {
   if (!$("tab-series")) return;
 
-  const isDay = state.seriesView === "day";
+  const view = state.seriesView;
+  const isDay = view === "day";
   document.querySelectorAll("#series-view-seg .seg-btn").forEach((button) =>
-    button.classList.toggle("active", button.dataset.view === state.seriesView)
+    button.classList.toggle("active", button.dataset.view === view)
   );
 
   let muscleSets;
+  let avgDays = 0; // month view: days behind the weekly average
+  let emptyText = "Nenhuma série registrada nesta semana.";
+  const cycleDaysEl = $("series-cycle-days");
+  cycleDaysEl.hidden = true;
+  $("series-prev").disabled = false;
   if (isDay) {
     const date = addDaysStr(todayStr(), state.seriesDayOffset);
     $("series-week-label").textContent = fmtDateFull(date);
@@ -2481,6 +3169,46 @@ function renderSeries() {
     $("series-prev").setAttribute("aria-label", "Dia anterior");
     $("series-next").setAttribute("aria-label", "Próximo dia");
     muscleSets = dailyMuscleSets(state.logs, state.exercisesById, date);
+    emptyText = "Nenhuma série registrada neste dia.";
+  } else if (view === "month") {
+    const bounds = monthBounds(todayStr(), state.seriesMonthOffset);
+    $("series-week-label").textContent = bounds.label;
+    $("series-prev").disabled = false;
+    $("series-next").disabled = state.seriesMonthOffset >= 0;
+    $("series-prev").setAttribute("aria-label", "Mês anterior");
+    $("series-next").setAttribute("aria-label", "Próximo mês");
+    muscleSets = monthMuscleSets(state.logs, state.exercisesById, bounds);
+    avgDays = bounds.daysCounted;
+    emptyText = "Nenhuma série registrada neste mês.";
+  } else if (view === "cycle") {
+    const programName = state.programs.find((p) => p.id === state.programId)?.name || "";
+    const cycles = cycleHistory(state.programId, state.days, state.sessions);
+    const index = cycles.length - 1 - state.seriesCycleOffset;
+    if (cycles.length === 0) {
+      state.seriesCycleOffset = 0;
+      $("series-week-label").textContent = programName || "Ciclo";
+      $("series-prev").disabled = true;
+      $("series-next").disabled = true;
+      muscleSets = [];
+      emptyText = "Nenhum ciclo deste programa ainda.";
+    } else {
+      if (index < 0) state.seriesCycleOffset = cycles.length - 1;
+      const cycle = cycles[cycles.length - 1 - state.seriesCycleOffset];
+      const total = daysOf(state.programId).length;
+      $("series-week-label").textContent = cycle.complete
+        ? `${programName} · ${fmtDate(cycle.start)} → ${fmtDate(cycle.end)} · ${cycle.durationDays} ${cycle.durationDays === 1 ? "dia" : "dias"}`
+        : `${programName} · em andamento · ${cycle.days.length}/${total} dias · desde ${fmtDate(cycle.start)}`;
+      $("series-prev").disabled = state.seriesCycleOffset >= cycles.length - 1;
+      $("series-next").disabled = state.seriesCycleOffset <= 0;
+      cycleDaysEl.textContent = cycle.days
+        .map((day) => `${day.dayName || "Dia"} ${fmtDate(day.date)}`)
+        .join(" · ");
+      cycleDaysEl.hidden = false;
+      muscleSets = cycleMuscleSets(state.logs, state.exercisesById, cycle);
+      emptyText = "Nenhuma série registrada neste ciclo.";
+    }
+    $("series-prev").setAttribute("aria-label", "Ciclo anterior");
+    $("series-next").setAttribute("aria-label", "Próximo ciclo");
   } else {
     const currentWeek = weekStartStr(todayStr());
     const weekStart = addDaysStr(currentWeek, state.seriesWeekOffset * 7);
@@ -2501,9 +3229,7 @@ function renderSeries() {
   list.innerHTML = "";
   $("series-card").hidden = rows.length === 0;
   $("series-empty").hidden = rows.length > 0;
-  $("series-empty").textContent = isDay
-    ? "Nenhuma série registrada neste dia."
-    : "Nenhuma série registrada nesta semana.";
+  $("series-empty").textContent = emptyText;
   if (!rows.some((muscle) => muscle.muscleId === state.seriesOpenMuscleId)) {
     state.seriesOpenMuscleId = null;
   }
@@ -2525,6 +3251,14 @@ function renderSeries() {
     const total = document.createElement("span");
     total.className = "series-total";
     total.textContent = fmtSeriesNumber(muscle.total);
+    if (avgDays > 0) {
+      total.textContent += muscle.total === 1 ? " série" : " séries";
+      const avg = document.createElement("span");
+      avg.className = "series-avg";
+      const perWeek = Math.round(weeklyAverage(muscle.total, avgDays) * 10) / 10;
+      avg.textContent = ` · ${perWeek}/sem`;
+      total.append(avg);
+    }
     row.append(name, total);
     row.addEventListener("click", () => {
       state.seriesOpenMuscleId = expanded ? null : muscle.muscleId;
@@ -2588,7 +3322,12 @@ function renderHist() {
 // Histórico > Cargas: stalled exercises and load progressions, all derived
 // from the logs (loadInsights in logic.js), nothing stored.
 function renderCargas() {
-  const { stalled, progressions } = loadInsights(state.logs, state.exercisesById, todayStr());
+  $("cargas-gym").textContent = `📍 ${gymName(state.gym)}`;
+  const { stalled, progressions } = loadInsights(
+    logsForGym(state.logs, state.gym),
+    state.exercisesById,
+    todayStr()
+  );
 
   const nameButton = (item, extraClass = "") => {
     const name = document.createElement("button");
@@ -2609,7 +3348,8 @@ function renderCargas() {
     const sub = document.createElement("span");
     sub.className = "item-sub";
     sub.textContent =
-      `${item.load}kg desde ${fmtDate(item.since)} (${item.days} dias) · tente ${item.suggestion}kg`;
+      `${fmtWeightNum(item.load)}kg desde ${fmtDate(item.since)} (${item.days} dias) · tente ` +
+      `${fmtWeightNum(item.suggestion)}kg${item.assisted ? " (menos contrapeso)" : ""}`;
     main.append(nameButton(item), sub);
     li.appendChild(main);
     stalledList.appendChild(li);
@@ -2629,7 +3369,7 @@ function renderCargas() {
     date.textContent = fmtDate(item.date);
     const change = document.createElement("span");
     change.className = "cargas-change";
-    change.textContent = `${item.from} → ${item.to}kg (+${item.delta}kg)`;
+    change.textContent = `${fmtWeightNum(item.from)} → ${fmtWeightNum(item.to)}kg (+${item.delta}kg)`;
     line.append(date, " · ", nameButton(item), " · ", change);
     li.appendChild(line);
     progressList.appendChild(li);
@@ -2664,6 +3404,7 @@ function renderSessions() {
     head.className = "group-head session-head";
     const line1 = document.createElement("span");
     line1.textContent = `${fmtDateFull(session.date)} · ${session.dayName}`;
+    appendGymTag(line1, session.gym);
     head.appendChild(line1);
     if (session.programName) {
       const line2 = document.createElement("span");
@@ -2807,7 +3548,9 @@ function renderCardio() {
 }
 
 function renderProgress() {
-  const options = exercisesFromLogs(state.logs);
+  $("prog-gym").textContent = `📍 ${gymName(state.gym)}`;
+  const gymLogs = logsForGym(state.logs, state.gym);
+  const options = exercisesFromLogs(gymLogs);
   const select = $("prog-exercise");
   if (!options.some((o) => o.exerciseId === state.progExerciseId)) {
     state.progExerciseId = options[0]?.exerciseId || null;
@@ -2822,7 +3565,7 @@ function renderProgress() {
   });
 
   const series = state.progExerciseId
-    ? progressionSeries(state.logs, state.progExerciseId)
+    ? progressionSeries(gymLogs, state.progExerciseId)
     : [];
   const chartEl = $("prog-chart");
   setChart(chartEl, lineChart(series.map((p) => ({ label: fmtDate(p.date), value: p.weight }))));
@@ -2830,7 +3573,7 @@ function renderProgress() {
 
   const table = $("prog-table");
   table.innerHTML = "";
-  const recent = state.logs
+  const recent = gymLogs
     .filter((l) => l.exerciseId === state.progExerciseId)
     .sort((a, b) => (a.date < b.date ? 1 : -1))
     .slice(0, 10);
@@ -3110,6 +3853,12 @@ function buildBackup() {
       similarIds: e.similarIds || [],
       refWeight: e.refWeight || "",
       note: e.note || "",
+      gymRefWeights: e.gymRefWeights || {},
+      gymNotes: e.gymNotes || {},
+      helpFlag: e.helpFlag === true,
+      assisted: e.assisted === true,
+      pulley: normalizePulley(e.pulley),
+      pulleyTwinId: e.pulleyTwinId || null,
       createdAt: iso(e.createdAt),
       updatedAt: iso(e.updatedAt),
     })),
@@ -3136,6 +3885,7 @@ function buildBackup() {
       exerciseName: l.exerciseName || "",
       dayName: l.dayName || "",
       programName: l.programName || "",
+      gym: logGym(l),
       sets: l.sets || [],
     })),
     sessions: state.sessions.map((session) => ({
@@ -3145,6 +3895,7 @@ function buildBackup() {
       dayId: session.dayId,
       dayName: session.dayName || "",
       programName: session.programName || "",
+      gym: logGym(session),
       finishedAt: iso(session.finishedAt),
     })),
     cardio: state.cardio.map((entry) => ({
@@ -3284,6 +4035,7 @@ const MUSCLE_REVIEW_KEY = "gym:muscle-review-v7-2";
 const MUSCLE_TAXONOMY_KEY = "gym:muscle-taxonomy-v7-3";
 const PROG3X_KEY = "gym:prog3x-v7-4";
 const PROG4X_KEY = "gym:prog4x-v7-6";
+const UL4X_TECH_KEY = "gym:ul4x-tech-v8-0";
 const BACKFILL_1004_KEY = "gym:backfill-1004-v7-7";
 const MOVE_LOWER_1101_KEY = "gym:move-lower-1101-v7-9";
 const FINISH_BACKFILL_DATES = ["2026-09-05"];
@@ -3349,6 +4101,7 @@ let finishBackfillStarted = false;
 let muscleTaxonomyStarted = false;
 let prog3xStarted = false;
 let prog4xStarted = false;
+let ul4xTechStarted = false;
 let backfill1004Started = false;
 let moveLower1101Started = false;
 let moveLower1101Settled = false;
@@ -3363,7 +4116,8 @@ let favoriteAppliedOnBoot = false;
 async function migrateRefWeights(exercises) {
   if (refWeightMigrationStarted || localStorage.getItem(REFWEIGHT_MIGRATION_KEY)) return;
   refWeightMigrationStarted = true;
-  const numericOnly = /^\d+(?:[.,]\d+)?$/;
+  // a leading minus is the sign of an assisted (counterweight) reference
+  const numericOnly = /^[-−]?\d+(?:[.,]\d+)?$/;
   const writes = [];
 
   exercises.forEach((ex) => {
@@ -3611,6 +4365,31 @@ async function applyProg4xMigration() {
   }
 }
 
+// v8.0: applies the agreed techniques (drop set, rest-pause, bi-sets) to the
+// "Upper Lower 4x" days in ONE batch. Silent when the program (or a day) is not
+// there yet: it simply retries on the next snapshot. Entries that already carry
+// technique / supersetWithNext / techNote are never touched (resolver rule).
+// Runs in #debug too, without persisting the flag.
+async function applyUl4xTechMigration() {
+  const isDebug = location.hash === "#debug";
+  if (ul4xTechStarted || (!isDebug && localStorage.getItem(UL4X_TECH_KEY))) return;
+  if (!exerciseSnapshotReady || !daysSnapshotReady || !programsSnapshotReady) return;
+  if (!state.programs.some((program) => program.id === PROG4X_PROGRAM_ID)) return;
+  const ul4xDays = state.days.filter((day) => day.programId === PROG4X_PROGRAM_ID);
+  if (ul4xDays.length === 0) return;
+  ul4xTechStarted = true;
+
+  const { updates } = resolveUl4xTechniques(ul4xDays, state.exercisesById);
+  try {
+    if (updates.length > 0) await db.applyUl4xTechniques({ updates });
+    if (!isDebug) localStorage.setItem(UL4X_TECH_KEY, "1");
+    if (updates.length > 0) toast("Técnicas aplicadas ao Upper Lower 4x.");
+  } catch (error) {
+    console.error("Erro na migração das técnicas do 4x:", error);
+    ul4xTechStarted = false;
+  }
+}
+
 // v7.7: one-time backfill of the 2026-10-04 workout that never reached
 // Firestore (the owner did not press "Finalizar treino"). Waits for every
 // snapshot it reads, resolves everything first and aborts with a toast on the
@@ -3760,6 +4539,7 @@ async function backfillFinishedSessions(logs) {
       dayId: log.dayId,
       dayName: log.dayName || "",
       programName: log.programName || "",
+      gym: logGym(log),
     })));
     localStorage.setItem(FINISH_BACKFILL_KEY, "1");
   } catch {
@@ -3800,6 +4580,7 @@ function onExercises(exercises) {
   applyMuscleTaxonomy();
   applyProg3xMigration();
   applyProg4xMigration();
+  applyUl4xTechMigration();
   applyBackfill1004();
   applyMoveLower1101();
   renderExercises();
@@ -3819,6 +4600,7 @@ function onPrograms(programs) {
   programsSnapshotReady = true;
   applyFavoriteOnBoot();
   applyProg4xMigration();
+  applyUl4xTechMigration();
   applyBackfill1004();
   applyMoveLower1101();
   renderProgramsList();
@@ -3833,6 +4615,7 @@ function onDays(days) {
   applyFavoriteOnBoot();
   applyProg3xMigration();
   applyProg4xMigration();
+  applyUl4xTechMigration();
   applyBackfill1004();
   applyMoveLower1101();
   renderProgramsList();
@@ -4086,6 +4869,7 @@ function wire() {
   $("program-select").addEventListener("change", (e) => {
     state.reorderMode = false;
     state.programId = e.target.value;
+    state.seriesCycleOffset = 0; // Séries > Ciclo opens on the newest cycle of the new program
     localStorage.setItem("gym:program", state.programId);
     state.dayId = null; // re-picked in selectDefaults
     renderTreino();
@@ -4161,6 +4945,10 @@ function wire() {
     state.search = e.target.value;
     renderExercises();
   });
+  $("gym-btn").addEventListener("click", () => setGymPickerOpen($("gym-list").hidden));
+  document.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest(".gym-picker")) setGymPickerOpen(false);
+  });
   $("muscle-filter-btn").addEventListener("click", () => {
     setMuscleFilterOpen($("muscle-filter-list").hidden);
   });
@@ -4170,6 +4958,8 @@ function wire() {
   });
   $("fab-new-exercise").addEventListener("click", () => openExerciseSheet(null));
   $("exercise-form").addEventListener("submit", submitExerciseForm);
+  $("ex-assisted").addEventListener("change", () => syncAssistedMinus("ex-assisted", "ex-refweight-minus"));
+  $("det-assisted").addEventListener("change", () => syncAssistedMinus("det-assisted", "det-refweight-minus"));
   exerciseMuscleComboboxes.primary = muscleCombobox({
     inputEl: $("ex-primary"),
     listEl: $("ex-primary-list"),
@@ -4200,6 +4990,9 @@ function wire() {
     tagsEl: $("ex-similar-tags"),
   });
   $("btn-exercise-delete").addEventListener("click", deleteCurrentExercise);
+  $("btn-pulley-twin-create").addEventListener("click", createPulleyTwinFromSheet);
+  $("btn-pulley-twin-open").addEventListener("click", openPulleyTwinFromSheet);
+  $("ex-pulley").addEventListener("change", renderPulleyTwinControls);
 
   // histórico
   document.querySelectorAll("#hist-seg .seg-btn").forEach((b) =>
@@ -4223,6 +5016,8 @@ function wire() {
   );
   $("series-prev").addEventListener("click", () => {
     if (state.seriesView === "day") state.seriesDayOffset--;
+    else if (state.seriesView === "month") state.seriesMonthOffset--;
+    else if (state.seriesView === "cycle") state.seriesCycleOffset++; // renderSeries clamps
     else state.seriesWeekOffset--;
     state.seriesOpenMuscleId = null;
     renderSeries();
@@ -4230,6 +5025,10 @@ function wire() {
   $("series-next").addEventListener("click", () => {
     if (state.seriesView === "day") {
       state.seriesDayOffset = Math.min(0, state.seriesDayOffset + 1);
+    } else if (state.seriesView === "month") {
+      state.seriesMonthOffset = Math.min(0, state.seriesMonthOffset + 1);
+    } else if (state.seriesView === "cycle") {
+      state.seriesCycleOffset = Math.max(0, state.seriesCycleOffset - 1);
     } else {
       state.seriesWeekOffset = Math.min(0, state.seriesWeekOffset + 1);
     }

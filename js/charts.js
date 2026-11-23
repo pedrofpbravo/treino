@@ -14,7 +14,7 @@ const VALUE_SIZE = 10;
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
 
-const fmtVal = (v) => String(Math.round(Number(v) * 10) / 10);
+const fmtVal = (v) => String(Math.round(Number(v) * 10) / 10).replace("-", "−");
 
 // The svg is (slots / CHART_SLOTS) times as wide as the scroll wrapper, so a
 // slot is always 1/CHART_SLOTS of the visible width.
