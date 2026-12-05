@@ -79,6 +79,7 @@ import {
   sortProgramsFavoriteFirst,
   favoriteProgramId,
   sortExercises,
+  searchExercisesByText,
   GYMS,
   DEFAULT_GYM,
   isGymId,
@@ -106,12 +107,13 @@ import {
   refreshAutoDrops,
   nextDropWeight,
   resolveUl4xTechniques,
+  resolveMuscleReview,
 } from "./logic.js";
 import { lineChart, barChart } from "./charts.js";
 
 // Shown in Ajustes so anyone can tell which deploy a phone is running.
 // Keep in sync with CACHE in sw.js.
-const APP_VERSION = "v8.0";
+const APP_VERSION = "v8.1";
 
 const $ = (id) => document.getElementById(id);
 
@@ -300,6 +302,7 @@ const state = {
   detailExerciseId: null,
   detailEffectiveExerciseId: null,
   exlogExerciseId: null, // exercise shown in the full-log sheet
+  techToday: null, // {dayId, exerciseId, entries}: open "Técnica de hoje" sheet
   progressionRows: [], // progression sheet: [{exerciseId, name, from, to, delta, on}]
   reorderMode: false,
   draftEntries: [], // day sheet: [{exerciseId, targetSets, repMin, repMax}]
@@ -337,6 +340,7 @@ let deferredCycle = null;
 function closeSheets() {
   const hadProgression = !$("sheet-progression").hidden;
   state.exlogExerciseId = null;
+  state.techToday = null;
   state.detailExerciseId = null;
   state.detailEffectiveExerciseId = null;
   state.progressionRows = [];
@@ -1188,9 +1192,16 @@ function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds, ss
   // technique pill and the pulley quick swap live on this line (no extra row)
   const techText = techniqueLabel(entry.technique);
   if (techText) {
-    const pill = document.createElement("span");
+    const pill = document.createElement("button");
+    pill.type = "button";
     pill.className = "wc-tech";
     pill.textContent = techText;
+    pill.setAttribute("aria-label", `Técnica de hoje: ${techText}`);
+    pill.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (state.reorderMode) return;
+      openTechToday(entry.exerciseId);
+    });
     ref.appendChild(pill);
   }
   // v8.0: quick swap to the other-pulley twin, only while NO set (warm-up
@@ -1282,7 +1293,7 @@ function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds, ss
   card.addEventListener("click", (e) => {
     if (state.reorderMode) return;
     if (card.dataset.suppressClick) return;
-    if (e.target.closest(".sets-editor, .wc-gear")) return;
+    if (e.target.closest(".sets-editor, .wc-gear, .wc-tech")) return;
     if (!started) {
       if (collapsedCards.delete(collapsedKey)) saveCollapsedCards();
       clearFinishedTimer();
@@ -1371,6 +1382,7 @@ function openDetailSheet(exerciseId) {
   $("det-assisted").checked = ex.assisted === true;
   syncAssistedMinus("det-assisted", "det-refweight-minus");
   $("detail-history-sub").textContent = historySummary(resolved.exerciseId);
+  $("detail-tech-sub").textContent = techTodaySummary(entry);
   renderDetailSubstitute(entry, resolved);
   openSheet("sheet-detail");
 }
@@ -1544,6 +1556,84 @@ function appendGymTag(el, gymId) {
   tag.className = "gym-tag";
   tag.textContent = ` · ${gymName(gymId)}`;
   el.appendChild(tag);
+}
+
+// ---------- technique of today (v8.1): edit one entry's technique from the card ----------
+// Works on a copy of today's effective entries; "Salvar para hoje" writes the
+// override (`__entries`) to the local draft only. Nothing permanent, no Firestore.
+
+function techTodaySummary(entry) {
+  const text = [
+    techniqueLabel(entry.technique),
+    entry.supersetWithNext === true ? "bi/tri-set" : "",
+    entry.techNote || "",
+  ].filter(Boolean).join(" · ");
+  return text || "nenhuma";
+}
+
+// No entry point from the bi/tri-set header (accepted): the gear sheet covers
+// exercises without a technique pill.
+function openTechToday(exerciseId) {
+  const day = currentDay();
+  if (!day) return;
+  const entries = effectiveDayEntries(day, dayDraftFor(todayStr(), day.id)).map((entry) => ({ ...entry }));
+  const idx = entries.findIndex((entry) => entry.exerciseId === exerciseId);
+  if (idx < 0) return;
+  state.techToday = { dayId: day.id, exerciseId, entries };
+  const resolved = resolveWorkoutExercise(entries[idx], dayDraftFor(todayStr(), day.id), state.exercisesById);
+  let label = resolved.exercise?.name || exerciseId;
+  if (resolved.substituted) label += ` (no lugar de ${resolved.originalExercise?.name || exerciseId})`;
+  $("sheet-tech-today-title").textContent = `Técnica de hoje · ${label}`;
+  renderTechToday();
+  openSheet("sheet-tech-today");
+}
+
+function renderTechToday() {
+  const ctx = state.techToday;
+  if (!ctx) return;
+  const idx = ctx.entries.findIndex((entry) => entry.exerciseId === ctx.exerciseId);
+  const body = $("tech-today-body");
+  body.innerHTML = "";
+  if (idx >= 0) body.appendChild(buildEntryTechRow(ctx.entries[idx], idx, ctx.entries, renderTechToday));
+}
+
+function closeTechToday() {
+  state.techToday = null;
+  $("sheet-tech-today").hidden = true;
+  // opened from the pill there is no sheet underneath: drop the backdrop too
+  if (!anySheetOpen()) closeSheets();
+}
+
+function applyTechToday(clear) {
+  const ctx = state.techToday;
+  const day = currentDay();
+  if (!ctx || !day || day.id !== ctx.dayId) return closeTechToday();
+  const entries = ctx.entries.map((entry) => ({ ...entry }));
+  const idx = entries.findIndex((entry) => entry.exerciseId === ctx.exerciseId);
+  if (idx < 0) return closeTechToday();
+  if (clear) {
+    delete entries[idx].technique;
+    delete entries[idx].supersetWithNext;
+    delete entries[idx].techNote;
+    // the previous entry no longer links into a technique-less exercise
+    if (idx > 0) delete entries[idx - 1].supersetWithNext;
+  }
+  const clean = sanitizeSupersets(entries);
+  const links = (list) => list.filter((entry) => entry.supersetWithNext === true).length;
+  const sig = (entry) => JSON.stringify(entryTechFields(entry));
+  const current = effectiveDayEntries(day, dayDraftFor(todayStr(), day.id));
+  // nothing changed: write nothing (no __entries, no draft)
+  if (!clear && clean.map(sig).join("|") === current.map(sig).join("|")) return closeTechToday();
+  const groupBroken = links(clean) < links(current);
+  // the copies keep every field (warmup, targets, technique): only this entry changed
+  setDraftEntries(todayStr(), day.id, clean);
+  closeTechToday();
+  if (!$("sheet-detail").hidden) {
+    const saved = clean.find((entry) => entry.exerciseId === ctx.exerciseId);
+    if (saved) $("detail-tech-sub").textContent = techTodaySummary(saved);
+  }
+  renderTreino();
+  toast(clear ? `Técnica removida só para hoje${groupBroken ? " · grupo desfeito" : ""}` : "Técnica salva para hoje");
 }
 
 function openExerciseLog(exerciseId) {
@@ -2216,7 +2306,7 @@ let techOpenIds = new Set();
 // The "Técnica" controls of one entry (expandable row under it): technique
 // select, count, "em", Bi/Tri-set toggle and the free note. Edits the draft
 // entry in place; selects re-render the list, the note input does not.
-function buildEntryTechRow(entry, idx) {
+function buildEntryTechRow(entry, idx, entries = state.draftEntries, rerender = renderDayEntries) {
   const box = document.createElement("div");
   box.className = "entry-tech-row";
   const technique = normalizeTechnique(entry.technique);
@@ -2244,7 +2334,7 @@ function buildEntryTechRow(entry, idx) {
     (value) => {
       if (!value) delete entry.technique;
       else entry.technique = { type: value, count: technique?.count || 2, on: technique?.on || "last" };
-      renderDayEntries();
+      rerender();
     }
   ));
   if (technique) {
@@ -2254,7 +2344,7 @@ function buildEntryTechRow(entry, idx) {
       technique.type === "dropset" ? "Número de reduções" : "Número de mini-sets",
       (value) => {
         entry.technique = { ...technique, count: Number(value) };
-        renderDayEntries();
+        rerender();
       }
     ));
     line.appendChild(mkSelect(
@@ -2263,7 +2353,7 @@ function buildEntryTechRow(entry, idx) {
       "Em quais séries",
       (value) => {
         entry.technique = { ...technique, on: value };
-        renderDayEntries();
+        rerender();
       }
     ));
   }
@@ -2274,15 +2364,15 @@ function buildEntryTechRow(entry, idx) {
   ss.className = "entry-ss" + (entry.supersetWithNext === true ? " on" : "");
   ss.textContent = "Bi/Tri-set com o próximo";
   ss.setAttribute("aria-pressed", String(entry.supersetWithNext === true));
-  const canLink = entry.supersetWithNext === true || canLinkSuperset(state.draftEntries, idx);
+  const canLink = entry.supersetWithNext === true || canLinkSuperset(entries, idx);
   ss.disabled = !canLink;
   if (!canLink) {
-    ss.title = idx >= state.draftEntries.length - 1 ? "Último exercício do dia" : "Máximo de 3 exercícios por grupo";
+    ss.title = idx >= entries.length - 1 ? "Último exercício do dia" : "Máximo de 3 exercícios por grupo";
   }
   ss.addEventListener("click", () => {
     if (entry.supersetWithNext === true) delete entry.supersetWithNext;
     else entry.supersetWithNext = true;
-    renderDayEntries();
+    rerender();
   });
   box.appendChild(ss);
 
@@ -2443,20 +2533,22 @@ function renderDayExResults() {
   const q = normalize($("day-ex-search").value);
   box.innerHTML = "";
   const chosen = new Set(state.draftEntries.map((e) => e.exerciseId));
-  const matches = q
-    ? sortExercises(state.exercises).filter(
-        (e) => !chosen.has(e.id) && (e.nameLower || normalize(e.name)).includes(q)
-      ).slice(0, 6)
+  const all = q
+    ? searchExercisesByText(state.exercises, state.muscles, q).filter((r) => !chosen.has(r.exercise.id))
     : [];
+  const limit = all.some((r) => r.match !== "name") ? 12 : 6;
+  const matches = all.slice(0, limit);
   box.hidden = matches.length === 0;
-  matches.forEach((ex) => {
+  matches.forEach(({ exercise: ex, match, muscleId }) => {
     const row = document.createElement("div");
     row.className = "picker-result";
     const name = document.createElement("span");
     name.textContent = ex.name;
     const sub = document.createElement("span");
     sub.className = "sub";
-    sub.textContent = muscleName(ex.primaryMuscleId);
+    sub.textContent = match === "name"
+      ? muscleName(ex.primaryMuscleId)
+      : `${muscleName(muscleId)} · ${match === "primary" ? "principal" : "secundário"}`;
     // pointerdown beats the input's blur, so the tap always lands
     row.addEventListener("pointerdown", (e) => {
       e.preventDefault();
@@ -2588,13 +2680,27 @@ function pulleyBadge(ex) {
   return badge;
 }
 
-function exerciseMatches(ex) {
-  const q = normalize(state.search);
-  if (q && !(ex.nameLower || normalize(ex.name)).includes(q)) return false;
+function passesMuscleFilter(ex) {
   if (!state.muscleFilter) return true;
   if (state.muscleFilter === FLAG_FILTER) return ex.helpFlag === true;
   const ids = [ex.primaryMuscleId, ...(ex.secondaryMuscleIds || [])];
   return ids.includes(state.muscleFilter);
+}
+
+// Text search (name or muscle) composed with the muscle popover filter (AND).
+// Returns the matching exercises plus, for those that entered by muscle, the
+// reason ("primary"/"secondary") used for the small tag on the row.
+function searchedExercises() {
+  if (!normalize(state.search)) {
+    return { list: state.exercises.filter(passesMuscleFilter), reasons: new Map() };
+  }
+  const found = searchExercisesByText(state.exercises, state.muscles, state.search)
+    .filter((r) => passesMuscleFilter(r.exercise));
+  const reasons = new Map();
+  found.forEach((r) => {
+    if (r.match !== "name") reasons.set(r.exercise.id, r.match);
+  });
+  return { list: found.map((r) => r.exercise), reasons };
 }
 
 function setMuscleFilterOpen(open) {
@@ -2655,7 +2761,8 @@ function renderExercises() {
   const listEl = $("exercises-list");
   listEl.innerHTML = "";
 
-  const visible = sortExercises(state.exercises.filter(exerciseMatches));
+  const searched = searchedExercises();
+  const visible = sortExercises(searched.list);
   const byMuscle = new Map();
   visible.forEach((ex) => {
     const key = ex.primaryMuscleId || "none";
@@ -2693,6 +2800,13 @@ function renderExercises() {
       const listPulley = pulleyBadge(ex);
       if (listPulley) name.append(" ", listPulley);
       if (ex.helpFlag === true) name.append(" ", helpFlagIcon());
+      const reason = searched.reasons.get(ex.id);
+      if (reason) {
+        const tag = document.createElement("span");
+        tag.className = "match-tag";
+        tag.textContent = reason === "primary" ? "principal" : "secundário";
+        name.append(" ", tag);
+      }
       main.appendChild(name);
       const subParts = [];
       const extras = (ex.secondaryMuscleIds || []).map(muscleName).filter(Boolean);
@@ -4036,6 +4150,7 @@ const MUSCLE_TAXONOMY_KEY = "gym:muscle-taxonomy-v7-3";
 const PROG3X_KEY = "gym:prog3x-v7-4";
 const PROG4X_KEY = "gym:prog4x-v7-6";
 const UL4X_TECH_KEY = "gym:ul4x-tech-v8-0";
+const MUSCLES_V81_KEY = "gym:muscles-v8-1";
 const BACKFILL_1004_KEY = "gym:backfill-1004-v7-7";
 const MOVE_LOWER_1101_KEY = "gym:move-lower-1101-v7-9";
 const FINISH_BACKFILL_DATES = ["2026-09-05"];
@@ -4102,6 +4217,7 @@ let muscleTaxonomyStarted = false;
 let prog3xStarted = false;
 let prog4xStarted = false;
 let ul4xTechStarted = false;
+let muscles81Started = false;
 let backfill1004Started = false;
 let moveLower1101Started = false;
 let moveLower1101Settled = false;
@@ -4390,6 +4506,45 @@ async function applyUl4xTechMigration() {
   }
 }
 
+// v8.1: one-time muscle review (primary/secondary muscles of 14 exercises, plus
+// deleting "Y raise" and the empty duplicate "Rosca martelo com halteres") in ONE
+// batch. Waits for exercises, days and logs; an empty logs snapshot (cold cache)
+// neither decides the duplicate's deletion nor burns the flag. The flag is set
+// AFTER the commit is queued (offline it only resolves on server ack). In #debug
+// the flag is neither read nor persisted, and a no-op run does not latch, so a
+// backup imported afterwards is still picked up by the next snapshot.
+async function applyMuscles81Migration() {
+  const isDebug = location.hash === "#debug";
+  if (muscles81Started || (!isDebug && localStorage.getItem(MUSCLES_V81_KEY))) return;
+  if (!exerciseSnapshotReady || !daysSnapshotReady || !logsSnapshotReady) return;
+  if (state.logs.length === 0 || state.exercises.length === 0) return;
+
+  const plan = resolveMuscleReview(state.exercises, state.days, state.logs);
+  plan.skipped.forEach((item) => console.warn("Revisão de músculos: pulado", item));
+  const changed = plan.updates.length + plan.deletes.length + plan.similarSwaps.length > 0;
+  if (!changed) {
+    if (!isDebug) localStorage.setItem(MUSCLES_V81_KEY, "1");
+    return;
+  }
+  muscles81Started = true; // in-flight guard (the fakedb emits synchronously, re-entering this function)
+  try {
+    const commit = db.applyMuscleReview(plan);
+    if (!isDebug) localStorage.setItem(MUSCLES_V81_KEY, "1");
+    await commit;
+    toast("Músculos dos exercícios revisados");
+    if (isDebug) {
+      // #debug re-evaluates (idempotent): picks up a backup imported later and
+      // snapshots that arrived while the guard was up.
+      muscles81Started = false;
+      applyMuscles81Migration();
+    }
+  } catch (error) {
+    console.error("Erro na revisão de músculos:", error);
+    if (!isDebug) localStorage.removeItem(MUSCLES_V81_KEY);
+    muscles81Started = false; // retry on the next snapshot
+  }
+}
+
 // v7.7: one-time backfill of the 2026-10-04 workout that never reached
 // Firestore (the owner did not press "Finalizar treino"). Waits for every
 // snapshot it reads, resolves everything first and aborts with a toast on the
@@ -4581,6 +4736,7 @@ function onExercises(exercises) {
   applyProg3xMigration();
   applyProg4xMigration();
   applyUl4xTechMigration();
+  applyMuscles81Migration();
   applyBackfill1004();
   applyMoveLower1101();
   renderExercises();
@@ -4601,6 +4757,7 @@ function onPrograms(programs) {
   applyFavoriteOnBoot();
   applyProg4xMigration();
   applyUl4xTechMigration();
+  applyMuscles81Migration();
   applyBackfill1004();
   applyMoveLower1101();
   renderProgramsList();
@@ -4616,6 +4773,7 @@ function onDays(days) {
   applyProg3xMigration();
   applyProg4xMigration();
   applyUl4xTechMigration();
+  applyMuscles81Migration();
   applyBackfill1004();
   applyMoveLower1101();
   renderProgramsList();
@@ -4629,6 +4787,7 @@ function onLogs(logs) {
   state.logsById = new Map(logs.map((l) => [l.id, l]));
   logsSnapshotReady = true;
   backfillFinishedSessions(logs);
+  applyMuscles81Migration();
   applyBackfill1004();
   applyMoveLower1101();
   renderTreino();
@@ -5085,6 +5244,10 @@ function wire() {
   $("btn-detail-history").addEventListener("click", () => openExerciseLog(state.detailEffectiveExerciseId));
   $("btn-exercise-history").addEventListener("click", () => openExerciseLog(state.editingExerciseId));
   $("btn-exlog-close").addEventListener("click", closeExerciseLog);
+  $("btn-detail-tech").addEventListener("click", () => openTechToday(state.detailExerciseId));
+  $("btn-tech-today-save").addEventListener("click", () => applyTechToday(false));
+  $("btn-tech-today-clear").addEventListener("click", () => applyTechToday(true));
+  $("btn-tech-today-cancel").addEventListener("click", closeTechToday);
   // The recovery pop-up is modal: only Registrar / Descartar close it.
   $("sheet-backdrop").addEventListener("click", () => {
     if (!$("sheet-recover").hidden) return;

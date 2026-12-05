@@ -131,7 +131,7 @@
       <section id="tab-exercicios" class="tab" hidden>
         <header class="tab-header">
           <h2>Exercícios</h2>
-          <input id="ex-search" class="search" type="search" placeholder="Buscar exercício…" autocomplete="off">
+          <input id="ex-search" class="search" type="search" placeholder="Buscar exercício ou músculo…" autocomplete="off">
           <div class="muscle-filter">
             <button id="muscle-filter-btn" class="chip" type="button" aria-haspopup="listbox" aria-expanded="false">Músculo: Todos ▾</button>
             <ul id="muscle-filter-list" class="filter-popover" role="listbox" aria-label="Filtrar por músculo" hidden></ul>
@@ -434,7 +434,7 @@
         <span>Exercícios (séries × reps)</span>
         <ul id="day-entries" class="rows"></ul>
         <div class="picker">
-          <input id="day-ex-search" placeholder="Buscar exercício para adicionar…" autocomplete="off">
+          <input id="day-ex-search" placeholder="Buscar exercício ou músculo para adicionar…" autocomplete="off">
           <div id="day-ex-results" class="picker-results" hidden></div>
         </div>
       </div>
@@ -455,6 +455,13 @@
       <span class="link-row-main">
         <span class="link-row-label">Histórico</span>
         <span class="link-row-sub" id="detail-history-sub"></span>
+      </span>
+      <span class="link-row-chev" aria-hidden="true">›</span>
+    </button>
+    <button type="button" id="btn-detail-tech" class="link-row">
+      <span class="link-row-main">
+        <span class="link-row-label">Técnica de hoje</span>
+        <span class="link-row-sub" id="detail-tech-sub"></span>
       </span>
       <span class="link-row-chev" aria-hidden="true">›</span>
     </button>
@@ -598,6 +605,19 @@
     <div class="sheet-actions">
       <span class="spacer"></span>
       <button type="button" id="btn-exlog-close" class="btn primary">Fechar</button>
+    </div>
+  </div>
+
+  <!-- Technique of today for one exercise (opened from the card pill or the gear sheet) -->
+  <div id="sheet-tech-today" class="sheet sheet-stack" hidden>
+    <h3 id="sheet-tech-today-title">Técnica de hoje</h3>
+    <p class="hint">Vale só para o treino de hoje. Para mudar sempre, use Ajustes &gt; Treinos.</p>
+    <div id="tech-today-body"></div>
+    <div class="sheet-actions">
+      <button type="button" id="btn-tech-today-clear" class="btn ghost">Tirar técnica</button>
+      <button type="button" id="btn-tech-today-cancel" class="btn ghost">Cancelar</button>
+      <span class="spacer"></span>
+      <button type="button" id="btn-tech-today-save" class="btn primary">Salvar para hoje</button>
     </div>
   </div>
 

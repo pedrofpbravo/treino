@@ -532,6 +532,30 @@ export async function applyUl4xTechniques({ updates }) {
   emit.days();
 }
 
+export async function applyMuscleReview({ updates, deletes, similarSwaps }) {
+  (updates || []).forEach(({ id: eid, primaryMuscleId, secondaryMuscleIds }) => {
+    const ex = store.exercises.find((e) => e.id === eid);
+    if (ex) Object.assign(ex, { primaryMuscleId, secondaryMuscleIds: [...secondaryMuscleIds], updatedAt: ts() });
+  });
+  (deletes || []).forEach(({ id: eid, dayPatches }) => {
+    (dayPatches || []).forEach(({ dayId, entries }) => {
+      const day = store.days.find((d) => d.id === dayId);
+      if (day) day.entries = entries.map((entry) => ({ ...entry }));
+    });
+    store.exercises.forEach((exercise) => {
+      exercise.similarIds = (exercise.similarIds || []).filter((x) => x !== eid);
+      if (exercise.pulleyTwinId === eid) exercise.pulleyTwinId = null;
+    });
+    store.exercises = store.exercises.filter((e) => e.id !== eid);
+  });
+  (similarSwaps || []).forEach(({ id: eid, similarIds }) => {
+    const ex = store.exercises.find((e) => e.id === eid);
+    if (ex) { ex.similarIds = [...similarIds]; ex.updatedAt = ts(); }
+  });
+  emit.days();
+  emit.exercises();
+}
+
 export async function createProgram4x({ creates, program, days, otherProgramIds }) {
   creates.forEach(({ id: eid, name, primaryMuscleId, secondaryMuscleIds }) => {
     const data = {

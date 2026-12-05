@@ -263,6 +263,37 @@ export function applyUl4xTechniques({ updates }) {
   return batch.commit();
 }
 
+// v8.1 one-time migration (muscle review): muscle updates, exercise deletions
+// (same cleanup as deleteExercise) and similarIds swaps, all in ONE batch.
+export function applyMuscleReview({ updates, deletes, similarSwaps }) {
+  const batch = writeBatch(fs);
+  (updates || []).forEach(({ id, primaryMuscleId, secondaryMuscleIds }) => {
+    batch.update(doc(fs, "exercises", id), {
+      primaryMuscleId,
+      secondaryMuscleIds,
+      updatedAt: serverTimestamp(),
+    });
+  });
+  (deletes || []).forEach(({ id, dayPatches, similarExerciseIds, twinExerciseIds }) => {
+    (dayPatches || []).forEach(({ dayId, entries }) => {
+      batch.update(doc(fs, "days", dayId), { entries });
+    });
+    const touched = new Set([...(similarExerciseIds || []), ...(twinExerciseIds || [])]);
+    touched.forEach((exerciseId) => {
+      batch.update(doc(fs, "exercises", exerciseId), {
+        similarIds: arrayRemove(id),
+        ...((twinExerciseIds || []).includes(exerciseId) ? { pulleyTwinId: null } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    });
+    batch.delete(doc(fs, "exercises", id));
+  });
+  (similarSwaps || []).forEach(({ id, similarIds }) => {
+    batch.update(doc(fs, "exercises", id), { similarIds, updatedAt: serverTimestamp() });
+  });
+  return batch.commit();
+}
+
 // ---------- cardio types ----------
 
 export function addCardioType(name, order) {

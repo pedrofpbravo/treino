@@ -425,7 +425,13 @@ input, select { font: inherit; }
   font-weight: 800;
   line-height: 1.4;
   white-space: nowrap;
+  font-family: inherit;
+  margin: 0;
+  cursor: pointer;
+  position: relative;
 }
+/* bigger touch target without changing the card height */
+.wc-tech::before { content: ""; position: absolute; inset: -12px -8px; }
 .workout-card.done .wc-tech { background: var(--card); }
 
 /* bi-set / tri-set: header above the first card, shared left bracket, tag */
@@ -989,7 +995,10 @@ input, select { font: inherit; }
   font-weight: 700;
 }
 .entry-tech-line select:first-child { flex: 1.4; }
-.entry-line .entry-ss {
+#tech-today-body .entry-tech-line { flex-wrap: wrap; }
+#tech-today-body .entry-tech-line select { flex: 1 1 30%; font-size: 12px; padding: 7px 4px; }
+#tech-today-body .entry-tech-line select:first-child { flex: 1 1 100%; }
+.entry-line .entry-ss, #tech-today-body .entry-ss {
   align-self: flex-start;
   padding: 6px 10px;
   border: 1px solid var(--line);
@@ -999,9 +1008,9 @@ input, select { font: inherit; }
   font-size: 12px;
   font-weight: 800;
 }
-.entry-line .entry-ss.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); }
-.entry-line .entry-ss:disabled { opacity: 0.45; }
-.entry-line input.entry-tech-note {
+.entry-line .entry-ss.on, #tech-today-body .entry-ss.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); }
+.entry-line .entry-ss:disabled, #tech-today-body .entry-ss:disabled { opacity: 0.45; }
+.entry-line input.entry-tech-note, #tech-today-body input.entry-tech-note {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--line);
@@ -1347,4 +1356,18 @@ input, select { font: inherit; }
   max-width: 88vw;
   text-align: center;
   box-shadow: 0 6px 20px rgba(30, 25, 18, 0.3);
+}
+
+/* search hit by muscle: small "principal"/"secundário" pill on the list row */
+.match-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  vertical-align: middle;
+  margin-left: 2px;
 }

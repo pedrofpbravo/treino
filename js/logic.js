@@ -2214,3 +2214,176 @@ export function loadInsights(logs, exercisesById, today) {
   stalled.sort((a, b) => b.days - a.days || a.name.localeCompare(b.name, "pt"));
   return { stalled, progressions };
 }
+
+// ---------- exercise search by name or muscle (v8.1) ----------
+
+// Short synonyms -> normalized muscle-name fragments (resolved against the
+// live muscle list by name, with the seed id as a fallback).
+const MUSCLE_SYNONYMS = {
+  costas: [["dorsais", "mus-dorsais"]],
+  trapezio: [["costas superiores", "mus-costas-superiores"]],
+  lats: [["dorsais", "mus-dorsais"]],
+  dorsal: [["dorsais", "mus-dorsais"]],
+  perna: [
+    ["quadriceps", "mus-quadriceps"],
+    ["posterior de coxa", "mus-posterior"],
+    ["gluteos", "mus-gluteos"],
+    ["adutores", "mus-adutores"],
+    ["panturrilha", "mus-panturrilha"],
+  ],
+  braco: [
+    ["biceps", "mus-biceps"],
+    ["triceps", "mus-triceps"],
+    ["antebraco", "mus-antebraco"],
+  ],
+  abs: [["abdomen", "mus-abdomen"]],
+  abdominal: [["abdomen", "mus-abdomen"]],
+  lombar: [["lombar", "mus-lombar"]],
+};
+
+function matchingMuscleIds(muscles, q) {
+  const ids = new Set();
+  if (q.length < 3) return ids;
+  muscles.forEach((m) => {
+    const name = normalize(m.name);
+    const words = name.split(/[^a-z]+/).filter((w) => w.length >= 4);
+    if (name.includes(q) || words.some((w) => q.includes(w))) ids.add(m.id);
+  });
+  Object.entries(MUSCLE_SYNONYMS).forEach(([key, targets]) => {
+    const hit = q === key || q === key + "s" || (q.length >= 4 && key.startsWith(q));
+    if (!hit) return;
+    targets.forEach(([frag, fallbackId]) => {
+      const found = muscles.filter((m) => normalize(m.name).includes(frag));
+      if (found.length > 0) found.forEach((m) => ids.add(m.id));
+      else if (muscles.some((m) => m.id === fallbackId)) ids.add(fallbackId);
+    });
+  });
+  return ids;
+}
+
+// -> [{exercise, match: "name"|"primary"|"secondary", muscleId|null}].
+// Name matches first, then primary-muscle, then secondary-muscle; each block
+// in sortExercises order; each exercise appears once (best reason).
+export function searchExercisesByText(exercises, muscles, query) {
+  const q = normalize(query);
+  if (!q) return [];
+  const muscleIds = matchingMuscleIds(muscles || [], q);
+  const blocks = { name: [], primary: [], secondary: [] };
+  sortExercises(exercises || []).forEach((ex) => {
+    if ((ex.nameLower || normalize(ex.name)).includes(q)) {
+      blocks.name.push({ exercise: ex, match: "name", muscleId: null });
+    } else if (muscleIds.has(ex.primaryMuscleId)) {
+      blocks.primary.push({ exercise: ex, match: "primary", muscleId: ex.primaryMuscleId });
+    } else {
+      const sec = (ex.secondaryMuscleIds || []).find((id) => muscleIds.has(id));
+      if (sec) blocks.secondary.push({ exercise: ex, match: "secondary", muscleId: sec });
+    }
+  });
+  return [...blocks.name, ...blocks.primary, ...blocks.secondary];
+}
+
+// ---------- v8.1: muscle review (one-time migration gym:muscles-v8-1) ----------
+// Ids are PRODUCTION ids. An update applies only when the exercise's CURRENT
+// primary muscle and secondary set (order ignored) equal `before` exactly.
+const mus = (key) => `mus-${key}`;
+export const MUSCLE_REVIEW_V81 = [
+  { id: "ex-remada_alta_articulada_maquina", before: { primary: mus("costas-superiores"), secondary: [mus("ombro-posterior"), mus("biceps")] }, after: { primary: mus("dorsais"), secondary: [mus("costas-superiores"), mus("biceps")] } },
+  { id: "MHeFrDckLVAjc2EgTZO9", before: { primary: mus("costas-superiores"), secondary: [] }, after: { primary: mus("costas-superiores"), secondary: [mus("dorsais"), mus("biceps"), mus("ombro-posterior")] } },
+  { id: "ex-hack_squat", before: { primary: mus("quadriceps"), secondary: [mus("gluteos")] }, after: { primary: mus("quadriceps"), secondary: [mus("gluteos"), mus("adutores")] } },
+  { id: "ex-agachamento_bulgaro", before: { primary: mus("quadriceps"), secondary: [mus("gluteos")] }, after: { primary: mus("quadriceps"), secondary: [mus("gluteos"), mus("adutores")] } },
+  { id: "ex-afundo_halteres", before: { primary: mus("quadriceps"), secondary: [] }, after: { primary: mus("quadriceps"), secondary: [mus("gluteos"), mus("adutores")] } },
+  { id: "R05NO33JdTeLAIkNlPFb", before: { primary: mus("quadriceps"), secondary: [] }, after: { primary: mus("quadriceps"), secondary: [mus("gluteos"), mus("adutores")] } },
+  { id: "mLHZ43JYXVnd5V8A30b0", before: { primary: mus("dorsais"), secondary: [] }, after: { primary: mus("dorsais"), secondary: [mus("biceps")] } },
+  { id: "wisiolXcxqhBRs8meVhA", before: { primary: mus("dorsais"), secondary: [] }, after: { primary: mus("dorsais"), secondary: [mus("biceps")] } },
+  { id: "6PSpWbhd9vGGo51d5Hrt", before: { primary: mus("dorsais"), secondary: [] }, after: { primary: mus("dorsais"), secondary: [mus("biceps"), mus("costas-superiores")] } },
+  { id: "FblqP5FxxNTJG3Isnpho", before: { primary: mus("ombro-anterior"), secondary: [] }, after: { primary: mus("ombro-anterior"), secondary: [mus("ombro-lateral"), mus("triceps")] } },
+  { id: "5asqlYxhgSf2Vclo4UPK", before: { primary: mus("biceps"), secondary: [] }, after: { primary: mus("biceps"), secondary: [mus("antebraco")] } },
+  { id: "om1q1u94rEnhEdfkjehg", before: { primary: mus("biceps"), secondary: [] }, after: { primary: mus("biceps"), secondary: [mus("antebraco")] } },
+  { id: "MjzjOM4mABVL8Fp3gSHQ", before: { primary: mus("biceps"), secondary: [] }, after: { primary: mus("biceps"), secondary: [mus("antebraco")] } },
+  { id: "sJWi25Kw1mlIfofjPBXZ", before: { primary: mus("ombro-anterior"), secondary: [] }, after: { primary: mus("ombro-posterior"), secondary: [] } },
+];
+export const MUSCLE_REVIEW_DELETE_Y_RAISE = "jZL20Eq6MSveybTJ05xc";
+export const MUSCLE_REVIEW_DUPLICATE_ID = "ex-rosca_martelo_halteres";
+export const MUSCLE_REVIEW_SURVIVOR_ID = "5asqlYxhgSf2Vclo4UPK";
+
+// Returns { updates: [{id, primaryMuscleId, secondaryMuscleIds}],
+//   deletes: [{id, dayPatches, similarExerciseIds, twinExerciseIds}],
+//   similarSwaps: [{id, similarIds}] (full final array, deleted ids removed),
+//   skipped: [{id, reason}] }. Pure: inputs are never mutated.
+export function resolveMuscleReview(exercises, days, logs) {
+  const exList = Array.isArray(exercises) ? exercises : [];
+  const byId = new Map(exList.map((e) => [e.id, e]));
+  const updates = [];
+  const skipped = [];
+  const sameSet = (a, b) => {
+    const sa = new Set(a || []);
+    const sb = new Set(b || []);
+    return sa.size === sb.size && [...sa].every((x) => sb.has(x));
+  };
+
+  MUSCLE_REVIEW_V81.forEach(({ id, before, after }) => {
+    const ex = byId.get(id);
+    if (!ex) return skipped.push({ id, reason: "ausente" });
+    if (ex.primaryMuscleId !== before.primary || !sameSet(ex.secondaryMuscleIds, before.secondary)) {
+      return skipped.push({ id, reason: "estado atual diferente do esperado" });
+    }
+    updates.push({ id, primaryMuscleId: after.primary, secondaryMuscleIds: [...after.secondary] });
+  });
+
+  // Which exercises to delete.
+  const deleteIds = [];
+  if (byId.has(MUSCLE_REVIEW_DELETE_Y_RAISE)) deleteIds.push(MUSCLE_REVIEW_DELETE_Y_RAISE);
+  const dupId = MUSCLE_REVIEW_DUPLICATE_ID;
+  if (byId.has(dupId)) {
+    const usedInLogs = (logs || []).some((l) => l.exerciseId === dupId || l.substitutedForId === dupId);
+    const usedInDays = (days || []).some((d) => (d.entries || []).some((e) => e.exerciseId === dupId));
+    if (usedInLogs || usedInDays) {
+      skipped.push({ id: dupId, reason: usedInLogs ? "tem logs" : "está em dias" });
+    } else {
+      deleteIds.push(dupId);
+    }
+  }
+  const deleteSet = new Set(deleteIds);
+
+  // Working copy of day entries so two deletes touching one day compose.
+  const workDays = new Map((days || []).map((d) => [d.id, d.entries || []]));
+  const deletes = deleteIds.map((id) => {
+    const ex = byId.get(id);
+    const dayPatches = [];
+    workDays.forEach((entries, dayId) => {
+      if (!entries.some((e) => e.exerciseId === id)) return;
+      let list = entries;
+      for (let i = list.findIndex((e) => e.exerciseId === id); i >= 0; i = list.findIndex((e) => e.exerciseId === id)) {
+        list = removeEntryAt(list, i);
+      }
+      list = sanitizeSupersets(list);
+      workDays.set(dayId, list);
+      dayPatches.push({ dayId, entries: list });
+    });
+    const similarExerciseIds = [...new Set([
+      ...(ex.similarIds || []),
+      ...exList.filter((o) => (o.similarIds || []).includes(id)).map((o) => o.id),
+    ])].filter((x) => x !== id && byId.has(x) && !deleteSet.has(x));
+    const twinExerciseIds = [...new Set([
+      ...(ex.pulleyTwinId ? [ex.pulleyTwinId] : []),
+      ...exList.filter((o) => o.pulleyTwinId === id).map((o) => o.id),
+    ])].filter((x) => x !== id && byId.has(x) && !deleteSet.has(x));
+    return { id, dayPatches, similarExerciseIds, twinExerciseIds };
+  });
+
+  // Duplicate deleted: whoever listed it as similar gets the survivor instead.
+  const similarSwaps = [];
+  if (deleteSet.has(dupId) && byId.has(MUSCLE_REVIEW_SURVIVOR_ID)) {
+    exList.forEach((o) => {
+      if (deleteSet.has(o.id) || !(o.similarIds || []).includes(dupId)) return;
+      const next = [];
+      (o.similarIds || []).forEach((sid) => {
+        const mapped = sid === dupId ? MUSCLE_REVIEW_SURVIVOR_ID : sid;
+        if (deleteSet.has(mapped) || mapped === o.id || next.includes(mapped)) return;
+        next.push(mapped);
+      });
+      similarSwaps.push({ id: o.id, similarIds: next });
+    });
+  }
+  return { updates, deletes, similarSwaps, skipped };
+}
