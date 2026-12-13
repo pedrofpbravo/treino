@@ -113,7 +113,7 @@ import { lineChart, barChart } from "./charts.js";
 
 // Shown in Ajustes so anyone can tell which deploy a phone is running.
 // Keep in sync with CACHE in sw.js.
-const APP_VERSION = "v8.1";
+const APP_VERSION = "v8.2";
 
 const $ = (id) => document.getElementById(id);
 
@@ -541,7 +541,9 @@ function refWeightFieldValue(ex, gymId = state.gym) {
 function applyGymFieldLabels(prefix, ex) {
   const other = state.gym !== DEFAULT_GYM;
   const suffix = other ? ` (${gymName(state.gym)})` : "";
-  $(`${prefix}-refweight-label`).textContent = `Peso de referência${suffix}`;
+  // the quick-detail sheet shares a row with Séries/Reps: shorter label there
+  const refLabel = prefix === "det" ? "Peso ref." : "Peso de referência";
+  $(`${prefix}-refweight-label`).textContent = `${refLabel}${suffix}`;
   $(`${prefix}-note-label`).textContent = other
     ? `Comentário (${gymName(state.gym)})`
     : "Comentário (posição da máquina, ajustes…)";
@@ -1149,6 +1151,15 @@ function buildWorkoutCard(entry, day, resolved, suggestionContext, warmupIds, ss
   const cardPulley = pulleyBadge(ex);
   if (cardPulley) nameLine.appendChild(cardPulley);
   if (ex?.helpFlag === true) nameLine.appendChild(helpFlagIcon());
+  if (ex?.assisted === true) {
+    const assistedMark = document.createElement("span");
+    assistedMark.className = "wc-assisted";
+    assistedMark.textContent = "⇣";
+    assistedMark.setAttribute("role", "img");
+    assistedMark.title = "Assistido (contrapeso)";
+    assistedMark.setAttribute("aria-label", "Assistido (contrapeso)");
+    card.appendChild(assistedMark);
+  }
   const target = targetLabel(entry);
   if (target) {
     const t = document.createElement("span");

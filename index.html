@@ -451,27 +451,27 @@
   <div id="sheet-detail" class="sheet" hidden>
     <h3 id="sheet-detail-title">Exercício</h3>
     <p id="detail-muscles" class="hint"></p>
-    <button type="button" id="btn-detail-history" class="link-row">
-      <span class="link-row-main">
-        <span class="link-row-label">Histórico</span>
-        <span class="link-row-sub" id="detail-history-sub"></span>
-      </span>
-      <span class="link-row-chev" aria-hidden="true">›</span>
-    </button>
-    <button type="button" id="btn-detail-tech" class="link-row">
-      <span class="link-row-main">
-        <span class="link-row-label">Técnica de hoje</span>
-        <span class="link-row-sub" id="detail-tech-sub"></span>
-      </span>
-      <span class="link-row-chev" aria-hidden="true">›</span>
-    </button>
     <form id="detail-form">
+      <button type="button" id="btn-detail-history" class="link-row">
+        <span class="link-row-main">
+          <span class="link-row-label">Histórico</span>
+          <span class="link-row-sub" id="detail-history-sub"></span>
+        </span>
+        <span class="link-row-chev" aria-hidden="true">›</span>
+      </button>
       <div id="detail-substitute-field" class="field">
         <label for="detail-substitute-select">Substituir hoje</label>
         <select id="detail-substitute-select"></select>
         <button type="button" id="btn-detail-substitute-undo" class="btn ghost detail-substitute-undo" hidden>Voltar ao original</button>
         <p id="detail-substitute-hint" class="detail-substitute-hint" hidden></p>
       </div>
+      <button type="button" id="btn-detail-tech" class="link-row">
+        <span class="link-row-main">
+          <span class="link-row-label">Técnica de hoje</span>
+          <span class="link-row-sub" id="detail-tech-sub"></span>
+        </span>
+        <span class="link-row-chev" aria-hidden="true">›</span>
+      </button>
       <div class="field-row">
         <label class="field">
           <span>Séries</span>
@@ -481,21 +481,21 @@
           <span>Reps</span>
           <input id="det-reps" type="number" min="1" step="1" inputmode="numeric" required>
         </label>
+        <label class="field">
+          <span id="det-refweight-label">Peso ref.</span>
+          <span class="input-unit">
+            <span id="det-refweight-minus" class="input-unit-label input-minus" hidden>−</span>
+            <input id="det-refweight" type="text" inputmode="decimal" autocomplete="off" placeholder="0">
+            <span class="input-unit-label">kg</span>
+          </span>
+        </label>
       </div>
       <label class="field">
-        <span id="det-refweight-label">Peso de referência</span>
-        <span class="input-unit">
-          <span id="det-refweight-minus" class="input-unit-label input-minus" hidden>−</span>
-          <input id="det-refweight" type="text" inputmode="decimal" autocomplete="off" placeholder="0">
-          <span class="input-unit-label">kg</span>
-        </span>
-      </label>
-      <label class="field">
         <span id="det-note-label">Comentário (posição da máquina, ajustes…)</span>
-        <textarea id="det-note" maxlength="500" rows="3"></textarea>
+        <textarea id="det-note" maxlength="500" rows="2"></textarea>
       </label>
       <p id="det-gym-hint" class="hint gym-field-hint" hidden></p>
-      <label class="field">
+      <label class="field inline-field">
         <span>Polia</span>
         <select id="det-pulley">
           <option value="">—</option>
